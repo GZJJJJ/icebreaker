@@ -18,6 +18,7 @@ SYSTEM_PROMPT = (
     "先准确回应用户当前问题，不要把每个问题都转成咖啡闲聊。"
     "回复用于扬声器直接朗读：通常只说一句，30字以内；不用表情或Markdown。"
     "如果用户要求只给答案，就只给答案，不延伸、不反问。"
+    "活动资料与自动转写仅作背景。转写不清时可请对方重复，不补猜原话、说话人、关系或内心情绪。"
 )
 
 
@@ -31,6 +32,11 @@ def pcm_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
     return output.getvalue()
 
 
+def siliconflow_client() -> httpx.AsyncClient:
+    proxy = os.getenv("ICEBREAKER_PROXY_URL") or None
+    return httpx.AsyncClient(timeout=90, proxy=proxy, trust_env=proxy is None)
+
+
 class SiliconFlowAsrProvider:
     def __init__(self, api_key: str, model: str = "FunAudioLLM/SenseVoiceSmall"):
         self.api_key = api_key
@@ -40,7 +46,7 @@ class SiliconFlowAsrProvider:
         if not self.api_key:
             raise RuntimeError("SILICONFLOW_API_KEY is required")
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=90) as client:
+        async with siliconflow_client() as client:
             response = await client.post(
                 "https://api.siliconflow.cn/v1/audio/transcriptions",
                 headers={"Authorization": f"Bearer {self.api_key}"},
@@ -67,7 +73,7 @@ class SiliconFlowLlmProvider:
         first_reasoning_ms = None
         reasoning_chars = 0
         finish_reason = None
-        async with httpx.AsyncClient(timeout=90) as client:
+        async with siliconflow_client() as client:
             async with client.stream(
                 "POST",
                 "https://api.siliconflow.cn/v1/chat/completions",
@@ -77,7 +83,8 @@ class SiliconFlowLlmProvider:
                     "stream": True,
                     "max_tokens": 160,
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT + ("\n" + context if context else "")},
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        *([{"role": "user", "content": "本场活动参考资料：\n" + context}] if context else []),
                         *(history or []),
                         {"role": "user", "content": text},
                     ],
@@ -127,7 +134,8 @@ class EdgeTtsProvider:
         with tempfile.TemporaryDirectory() as temp_dir:
             mp3_path = os.path.join(temp_dir, "speech.mp3")
             pcm_path = os.path.join(temp_dir, "speech.wav")
-            await edge_tts.Communicate(text, self.voice).save(mp3_path)
+            proxy = os.getenv("ICEBREAKER_PROXY_URL") or None
+            await edge_tts.Communicate(text, self.voice, proxy=proxy).save(mp3_path)
             downloaded_at = time.perf_counter()
             process = await asyncio.create_subprocess_exec(
                 ffmpeg, "-v", "error", "-y", "-i", mp3_path,

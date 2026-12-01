@@ -4,11 +4,28 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Use the currently activated ESP-IDF installation and the project's saved menuconfig.
+if ($env:IDF_PATH -and $env:IDF_PYTHON_ENV_PATH) {
+    $idf = Join-Path $env:IDF_PATH 'tools\idf.py'
+    $interpreter = Join-Path $env:IDF_PYTHON_ENV_PATH 'Scripts\python.exe'
+    Push-Location -LiteralPath $PSScriptRoot
+    try {
+        & $interpreter $idf -D IDF_TARGET=esp32s3 -D ICEBREAKER_TEXT_UI_TEST=OFF build
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($Flash) {
+            $portArgs = if ($PSBoundParameters.ContainsKey('Port')) { @('-p', $Port) } else { @() }
+            & $interpreter $idf @portArgs flash monitor
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+    } finally { Pop-Location }
+    return
+}
+# Compatibility with the original lab PC's offline toolchain and Wi-Fi files.
 $idfPath = "C:\Users\Joe\esp\v5.5.6\esp-idf"
 $idfProfile = "C:\Espressif\tools\Microsoft.v5.5.6.PowerShell_profile.ps1"
 
 if (-not (Test-Path $idfPath) -or -not (Test-Path $idfProfile)) {
-    throw "ESP-IDF or its activated PowerShell profile was not found"
+    throw "Open an activated ESP-IDF 5.5.6 PowerShell, then rerun this command."
 }
 
 . $idfProfile

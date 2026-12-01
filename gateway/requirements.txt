@@ -5,3 +5,6 @@ pytest-asyncio>=0.24,<1
 # Optional real providers:
 edge-tts>=7,<8
 imageio-ffmpeg>=0.5,<1
+# Local inference on a consented QVGA frame using the supplied YuNet model.
+opencv-python-headless>=4.10,<5
+Pillow>=10,<13

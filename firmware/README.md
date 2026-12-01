@@ -1,5 +1,7 @@
 # Icebreaker standalone firmware
 
+正常模式的当前按键、双键相机授权和配套 Gateway 见[桌面主持原型实施方案](../docs/HOSTING_PROTOTYPE.md)。下文保留旧版本的联调和文字专用验收记录。
+
 这是从零开始的 ESP-IDF 固件基线，不使用 OpenVela，也不依赖现有
 `icebreaker`/`xiaozhi` 固件协议。
 
@@ -13,7 +15,7 @@
 - `POST /api/interrupt` 触发本地停播状态
 - 可配置 GPIO 中断按键
 - 已验证 DNESP32S3B V1.1 / ES8311，24 kHz mono PCM16，录音上传时转为 16 kHz
-- K0 第一次按下录音，第二次结束；等待回复或播报时按下可打断，再按可开始下一轮
+- K0 第一次按下录音，第二次结束。每轮先丢弃首个 100 ms 读取块，避免把按键前留在 I2S 缓冲区的声音上传。等待回复或播报时可按 K0 打断。
 - 单一异步播放任务；`tts.end` 后播放完整 PCM，实际播完后活动中回到 `hosting`，未加入时回到 `idle`。
 - ST7789 使用中文状态和操作提示；加入前提示语音上传云端，活动中显示“聆听中”。
 - K1 选择主题；K2 加入已告知语音处理方式的活动，自动启用基础旁听，无额外旁听开关。活动中 K2 结束并停止采集；暂停/恢复也可通过 `/api/activity` 控制。加入前须向所有参与者说明语音分段发送至云端 ASR，不把一人的按键视为替未获告知者同意。
@@ -38,7 +40,7 @@ JPEG 起止标记只作初步检查，浏览器预览失败会显示解码错误
 
 旁听 binary 消息为 `IBAMBI1\0` + 32 字节 ASCII `activity_id` + PCM16LE/16 kHz mono。
 活动暂停/恢复会更换 ID，旧音频不能混入新活动。需同步更新并重启 Gateway；老固件不支持旁听，面板会提示更新。
-`GET /health` 的 `capture_active` 仍仅代表 K0 录音；旁听看 `ambient_listening`、`ambient_segments_sent`、`ambient_upload_failures`。这些计数是本次开机以来的累计值，不包含音频正文。
+`GET /health` 的 `firmware_mode` 区分正常主持版（`normal`）和文字验收版（`text_ui_test`），`elf_sha256_prefix` 可与本机构建的 ELF 文件 SHA-256 前缀核对。`mic_reads` 是应用调用麦克风读取的累计次数。正常固件冷启动后，在首次按 K0 或加入活动前应为零。暂停和结束后该计数应停止增长。I2S 与编解码器仍处于双工配置。`capture_active` 表示 K0 录音，活动旁听看 `ambient_listening`。上传成功的旁听终稿和上传失败次数分别见 `ambient_segments_sent` 和 `ambient_upload_failures`。
 
 ## 构建
 
@@ -131,9 +133,9 @@ gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter -I tests/stubs -I main 
 python firmware/tests/test_device_audio.py http://<device-ip>
 ```
 
-完整设备会话回归：先停止真实 Gateway，再运行下面脚本。它在电脑 8765 端口启动离线 Gateway，驱动同一个 K0 队列，覆盖连续两轮、打断、下一轮、正常 CLOSE/网络异常重连后的下一轮；录音经过真实麦克风，ASR/LLM/TTS 使用替身且输出静音，不调用云端。结束后须重新启动真实 Gateway。
+实机会话回归使用最新正常固件。设备联网后，从串口的 `Device HTTP` 行取得设备地址。先告知在场人员，选取安静的测试环境并停止电脑上的 Gateway，然后从仓库根目录运行脚本。脚本在 8765 端口为目标板提供离线 Gateway，通过设备按键队列选择主题、加入、换题、打断、结束和重新加入，通过设备活动接口测试播放中暂停。录音使用板上麦克风，云服务由本地替身代替。脚本检查开场文字和实际写入播放器的静音 PCM，检查停止后的读取与上传计数，并检查新一桌的模型输入有无上一桌的测试词。听感与实体按键需另做现场检查。
 
 ```powershell
-python firmware/tests/test_device_sessions.py http://<device-ip>
+.\gateway\.venv\Scripts\python.exe firmware/tests/test_device_sessions.py http://<device-ip>
 .\gateway\start.ps1
 ```

@@ -171,9 +171,13 @@
       }
       else if (event === 'reply.stage') setDevice('处理阶段：' + p.stage);
       else if (event === 'asr.final') setText('asr', p.text);
+      else if (event === 'ambient.partial') {
+        setText('ambient', p.text);
+        setText('ambientMeta', '临时转写 · 等待句尾校正');
+      }
       else if (event === 'ambient.final') {
         setText('ambient', p.text);
-        setText('ambientMeta', '最近一段 · 音频 ' + p.audio_ms + ' ms · ASR ' + p.asr_ms + ' ms · 保留 ' + p.ambient_segments + ' 段');
+        setText('ambientMeta', (p.boundary === 'cut' ? '达到分段上限 · ' : '最近一段 · ') + '音频 ' + p.audio_ms + ' ms · ASR ' + p.asr_ms + ' ms · 保留 ' + p.ambient_segments + ' 段');
       }
       else if (event === 'ambient.speech') { setText('hint', ''); }
       else if (event === 'ambient.gap') { setText('ambientMeta', 'ASR 处理不及：已跳过旧片段，保留最新待识别片段。'); }
@@ -183,6 +187,7 @@
                             p.listening_enabled ? ' · 旁听需更新固件' : ' · 活动旁听已停止'));
       }
       else if (event === 'llm.delta') { llmText = (llmText + (p.text || '')).slice(0, 32000); setText('llm', llmText); }
+      else if (event === 'host.topic') { llmText = p.text || ''; setText('llm', llmText); }
       else if (event === 'hint.suggestion') setText('hint', p.text);
       else if (event === 'reply.metrics') {
         const t = p.timings_ms || {};

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -45,7 +46,6 @@ static const char *THEMES[] = {"travel", "film", "reading", "general"};
 static atomic_uint s_silence_ms;
 static int64_t s_last_hint_at;
 static atomic_bool s_ambient_listening;
-static atomic_uint s_ambient_segments_sent;
 static atomic_uint s_ambient_upload_failures;
 static atomic_bool s_display_dirty = true;
 static const char *state_name(app_state_t state);
@@ -58,11 +58,13 @@ static void display_task(void *arg)
     while (true) {
         if (atomic_exchange(&s_display_dirty, false)) {
             uint16_t hint[81];
-            gateway_client_copy_hint(hint);
+            const bool suggestion = gateway_client_copy_card(hint);
             const bool active = gateway_client_activity_state() == ACTIVITY_ACTIVE;
             board_display_hint(state_name(s_state), THEMES[s_selected_theme],
                                gateway_client_hints_enabled() || s_hint_consent, active,
-                               active && s_state == APP_STATE_HOSTING ? hint : NULL);
+                               active && s_state == APP_STATE_HOSTING ? hint : NULL,
+                               suggestion, gateway_client_scene_note(), gateway_client_scene_feedback(),
+                               gateway_client_vision_enabled(), s_ambient_listening);
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -88,7 +90,7 @@ static bool audio_chunk_has_voice(const int16_t *samples, size_t count)
     uint64_t energy = 0;
     for (size_t i = 0; i < count; ++i) {
         const int32_t centered = (int32_t)samples[i] - mean;
-        energy += (uint64_t)(centered * centered);
+        energy += (uint64_t)((int64_t)centered * centered);
     }
     return energy / count > 450000;
 }
@@ -135,14 +137,17 @@ static void player_event(audio_player_event_t event)
 
 static void gateway_event(gateway_event_t event)
 {
-    if (event == GATEWAY_ACTIVITY_CHANGED) {
+    if (event == GATEWAY_DISPLAY_CHANGED) {
+        refresh_display();
+    } else if (event == GATEWAY_ACTIVITY_CHANGED) {
+        const activity_state_t activity = gateway_client_activity_state();
         const char *theme = gateway_client_activity_theme();
         s_hint_consent = gateway_client_hints_enabled();
         for (unsigned i = 0; i < 4; ++i) {
             if (strcmp(theme, THEMES[i]) == 0) s_selected_theme = i;
         }
-        if (!s_capture_active && !audio_player_busy()) {
-            const activity_state_t activity = gateway_client_activity_state();
+        if (activity == ACTIVITY_PAUSED || activity == ACTIVITY_ENDED ||
+            (!s_capture_active && !audio_player_busy())) {
             set_state(app_resting_state(activity));
             refresh_display();
         }
@@ -151,7 +156,7 @@ static void gateway_event(gateway_event_t event)
             set_state(APP_STATE_IDLE);
         }
     } else if (event == GATEWAY_THINKING) {
-        if (!s_capture_requested && !s_capture_cancelled) {
+        if (!s_capture_requested) {
             set_state(APP_STATE_THINKING);
         }
     } else if (event == GATEWAY_IDLE) {
@@ -183,10 +188,12 @@ static void stop_audio(void)
 static esp_err_t activity_command(const char *action, const char *scene, const char *theme,
                                   bool hints_enabled)
 {
-    if (gateway_client_activity_pending()) return ESP_ERR_INVALID_STATE;
+    const bool stopping = strcmp(action, "pause") == 0 || strcmp(action, "end") == 0;
+    if (!stopping && gateway_client_activity_pending()) return ESP_ERR_INVALID_STATE;
     if (strcmp(action, "start") == 0 && (s_capture_active || audio_player_busy()))
         return ESP_ERR_INVALID_STATE;
-    if (strcmp(action, "pause") == 0 || strcmp(action, "end") == 0) {
+    if (stopping) {
+        gateway_client_block_capture();
         stop_audio();
     }
     if (strcmp(action, "hints_on") == 0 || strcmp(action, "hints_off") == 0)
@@ -214,6 +221,7 @@ static void capture_task(void *arg)
     if (ambient == NULL) ESP_LOGE(TAG, "ambient capture buffer unavailable");
 
     size_t captured_frames = 0;
+    bool first_manual_chunk = true;
     char ambient_id[33] = "";
     bool was_ambient = false;
     unsigned warmup_chunks = 0;
@@ -221,7 +229,8 @@ static void capture_task(void *arg)
         if (!s_capture_active) {
             char current_id[33];
             if (ambient != NULL && !audio_player_busy() &&
-                (s_state == APP_STATE_HOSTING || s_state == APP_STATE_INTERRUPTED) &&
+                (s_state == APP_STATE_HOSTING || s_state == APP_STATE_INTERRUPTED ||
+                 (s_state == APP_STATE_THINKING && gateway_client_host_turn())) &&
                 gateway_client_activity_capture_id(current_id)) {
                 if (!was_ambient || strcmp(current_id, ambient_id) != 0) {
                     ambient_capture_reset(ambient);
@@ -230,7 +239,7 @@ static void capture_task(void *arg)
                     if (strcmp(current_id, ambient_id) != 0) s_last_hint_at = 0;
                     memcpy(ambient_id, current_id, sizeof(ambient_id));
                     was_ambient = true;
-                    set_state(APP_STATE_HOSTING);
+                    if (!gateway_client_host_turn()) set_state(APP_STATE_HOSTING);
                 }
                 if (board_read_audio(pcm, frames) != ESP_OK) {
                     s_ambient_listening = false;
@@ -239,18 +248,21 @@ static void capture_task(void *arg)
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
-                if (s_capture_active || s_state != APP_STATE_HOSTING ||
+                if (s_capture_active || audio_player_busy() ||
+                    (s_state != APP_STATE_HOSTING && !gateway_client_host_turn()) ||
                     !gateway_client_activity_capture_id(current_id) ||
                     strcmp(current_id, ambient_id) != 0) {
                     s_ambient_listening = false;
                     continue;
                 }
                 if (warmup_chunks > 0) { warmup_chunks--; continue; }
-                s_ambient_listening = true;
+                if (!atomic_exchange(&s_ambient_listening, true)) refresh_display();
                 const bool voice = audio_chunk_has_voice(pcm, frames);
                 for (size_t i = 0; i < out_frames; ++i) {
                     downsampled[i] = pcm[(i * SAMPLE_RATE) / TARGET_RATE];
                 }
+                bool cut = ambient->chunks + 1 == AMBIENT_MAX_CHUNKS &&
+                    (voice || ambient->quiet_chunks + 1 < AMBIENT_QUIET_CHUNKS);
                 const unsigned result = ambient_capture_push(ambient, downsampled, voice);
                 if (result & AMBIENT_STARTED) {
                     gateway_client_ambient_speech(ambient_id);
@@ -258,18 +270,21 @@ static void capture_task(void *arg)
                 }
                 if (voice) s_silence_ms = 0;
                 else if (s_silence_ms < 25000) s_silence_ms += CHUNK_MS;
-                if (result & AMBIENT_READY) {
+                // A partial contains the whole prefix of the current utterance; a final replaces it.
+                bool partial = gateway_client_periodic_asr() && !(result & AMBIENT_READY) && ambient->active &&
+                    ambient->voice_chunks >= AMBIENT_MIN_VOICE_CHUNKS && ambient->chunks % 20 == 0;
+                if ((result & AMBIENT_READY) || partial) {
                     if (gateway_client_send_ambient(ambient_id, ambient->pcm,
-                        ambient->chunks * AMBIENT_CHUNK_SAMPLES * sizeof(int16_t)) != ESP_OK) {
+                        ambient->chunks * AMBIENT_CHUNK_SAMPLES * sizeof(int16_t), partial, cut) != ESP_OK) {
                         s_ambient_upload_failures++;
                         ESP_LOGW(TAG, "ambient segment upload failed");
-                    } else {
-                        s_ambient_segments_sent++;
                     }
-                    ambient_capture_reset(ambient);
+                    if (!partial) ambient_capture_reset(ambient);
                 }
                 const int64_t now = esp_timer_get_time();
-                if (gateway_client_hints_enabled() && s_silence_ms >= 25000 &&
+                if (gateway_client_vision_enabled() && !gateway_client_host_turn())
+                    gateway_client_request_scene();
+                if (!gateway_client_host_turn() && gateway_client_hints_enabled() && s_silence_ms >= 25000 &&
                     (s_last_hint_at == 0 || now - s_last_hint_at >= 60000000LL) &&
                     gateway_client_hint_request((uint32_t)s_silence_ms) == ESP_OK) {
                     s_last_hint_at = now;
@@ -297,6 +312,7 @@ static void capture_task(void *arg)
                 }
             }
             captured_frames = 0;
+            first_manual_chunk = true;
             s_capture_active = false;
             continue;
         }
@@ -310,6 +326,12 @@ static void capture_task(void *arg)
             continue;
         }
         if (s_capture_cancelled) {
+            continue;
+        }
+        // RX shares the duplex codec with playback. Discard the first 100 ms
+        // read of each K0 turn so pre-press DMA samples cannot enter the upload.
+        if (first_manual_chunk) {
+            first_manual_chunk = false;
             continue;
         }
         // Gateway and SenseVoice run at 16 kHz; the board codec runs at 24 kHz.
@@ -347,15 +369,32 @@ static void IRAM_ATTR button_isr(void *arg)
 static void button_task(void *arg)
 {
     uint32_t event;
-    TickType_t last_trigger[4] = {0};
+    TickType_t last_trigger[7] = {0};
     while (xQueueReceive(s_button_events, &event, portMAX_DELAY) == pdTRUE) {
-        if (event < 1 || event > 4) continue;
+        if (event < 1 || event >= sizeof(last_trigger) / sizeof(last_trigger[0])) continue;
         vTaskDelay(pdMS_TO_TICKS(40));
         const TickType_t now = xTaskGetTickCount();
         if (last_trigger[event] != 0 && (now - last_trigger[event]) < pdMS_TO_TICKS(500)) {
             continue;
         }
         last_trigger[event] = now;
+        if (event == 6) {
+            gateway_client_set_vision(!gateway_client_vision_enabled());
+            refresh_display();
+            continue;
+        }
+        if (event == 5) {
+            const activity_state_t activity = gateway_client_activity_state();
+            if (activity == ACTIVITY_ACTIVE || activity == ACTIVITY_PAUSED) {
+                activity_command(activity == ACTIVITY_PAUSED ? "resume" : "pause", NULL, NULL, false);
+            } else if (!s_capture_active && !audio_player_busy()) {
+#ifndef ICEBREAKER_TEXT_UI_TEST
+                gateway_client_request_scene();
+#endif
+            }
+            refresh_display();
+            continue;
+        }
         if (event == 4) {
             const bool enabled = gateway_client_activity_state() == ACTIVITY_ACTIVE ||
                                  gateway_client_activity_state() == ACTIVITY_PAUSED
@@ -365,7 +404,11 @@ static void button_task(void *arg)
                 if (gateway_client_activity(enabled ? "hints_on" : "hints_off", NULL, NULL, enabled) != ESP_OK)
                     ESP_LOGW(TAG, "hint permission update failed");
             } else {
+#ifdef ICEBREAKER_TEXT_UI_TEST
                 s_hint_consent = enabled;
+#else
+                gateway_client_cycle_scene();
+#endif
                 refresh_display();
             }
             continue;
@@ -384,6 +427,11 @@ static void button_task(void *arg)
                 continue;
             }
 #endif
+            if (activity == ACTIVITY_ACTIVE && !s_capture_active && !audio_player_busy() &&
+                s_state == APP_STATE_HOSTING) {
+                gateway_client_activity("next", NULL, NULL, false);
+                continue;
+            }
             if (!gateway_client_activity_pending() && activity != ACTIVITY_ACTIVE &&
                 activity != ACTIVITY_PAUSED && !s_capture_active && !audio_player_busy()) {
                 s_selected_theme = (s_selected_theme + 1) % 4;
@@ -394,11 +442,15 @@ static void button_task(void *arg)
         if (event == 3) {
             const activity_state_t activity = gateway_client_activity_state();
             const char *action = activity == ACTIVITY_ACTIVE || activity == ACTIVITY_PAUSED ? "end" : "start";
-            if (activity_command(action, "social", THEMES[s_selected_theme], s_hint_consent) != ESP_OK)
+            if (activity_command(action, gateway_client_selected_scene(), THEMES[s_selected_theme], s_hint_consent) != ESP_OK)
                 ESP_LOGW(TAG, "activity command unavailable");
             continue;
         }
         s_button_presses++;
+        if (gateway_client_cancel_scene()) {
+            refresh_display();
+            continue;
+        }
         ESP_LOGI(TAG, "button pressed: state=%s capture=%s",
                  state_name(s_state), s_capture_requested ? "on" : "off");
 
@@ -430,6 +482,9 @@ static void activity_buttons_task(void *arg)
 {
     uint8_t previous = 0;
     TickType_t key1_started = 0;
+    TickType_t key2_started = 0;
+    TickType_t chord_started = 0;
+    bool chord = false, chord_sent = false;
     bool key1_long_sent = false;
     while (true) {
         uint8_t buttons = 0;
@@ -439,6 +494,24 @@ static void activity_buttons_task(void *arg)
             const bool key2_down = (buttons & (1u << 2)) != 0;
             const bool key1_was_down = (previous & (1u << 1)) != 0;
             const bool key2_was_down = (previous & (1u << 2)) != 0;
+            if (!chord && key1_down && key2_down && !key1_long_sent &&
+                gateway_client_activity_state() == ACTIVITY_ACTIVE) {
+                chord = true;
+                chord_sent = false;
+                chord_started = now;
+            }
+            if (chord) {
+                if (!key1_down || !key2_down) chord_sent = true;
+                if (!chord_sent && now - chord_started >= pdMS_TO_TICKS(1200)) {
+                    const uint32_t event = 6;
+                    xQueueSend(s_button_events, &event, 0);
+                    chord_sent = true;
+                }
+                if (!key1_down && !key2_down) { chord = false; key1_long_sent = false; }
+                previous = buttons;
+                vTaskDelay(pdMS_TO_TICKS(30));
+                continue;
+            }
             if (key1_down && !key1_was_down) {
                 key1_started = now;
                 key1_long_sent = false;
@@ -455,7 +528,9 @@ static void activity_buttons_task(void *arg)
                 key1_started = 0;
             }
             if (key2_down && !key2_was_down) {
-                const uint32_t event = 3;
+                key2_started = now;
+            } else if (!key2_down && key2_was_down) {
+                const uint32_t event = now - key2_started >= pdMS_TO_TICKS(800) ? 5 : 3;
                 xQueueSend(s_button_events, &event, 0);
             }
             previous = buttons;
@@ -501,21 +576,26 @@ static esp_err_t button_init(void)
 
 static esp_err_t health_handler(httpd_req_t *request)
 {
-    char response[448];
-    const int length = snprintf(response, sizeof(response),
-                                "{\"ok\":true,\"state\":\"%s\",\"audio_stopped\":%s,"
-                                "\"capture_active\":%s,\"capture_requested\":%s,"
-                                "\"ambient_listening\":%s,\"ambient_segments_sent\":%u,"
-                                "\"ambient_upload_failures\":%u,"
-                                "\"button_presses\":%u,\"uptime_ms\":%lld}\n",
-                                state_name(s_state), s_audio_stopped ? "true" : "false",
-                                 s_capture_active ? "true" : "false",
-                                 s_capture_requested ? "true" : "false",
-                                 s_ambient_listening ? "true" : "false",
-                                 (unsigned)s_ambient_segments_sent, (unsigned)s_ambient_upload_failures,
-                                 (unsigned)s_button_presses, esp_timer_get_time() / 1000);
+#ifdef ICEBREAKER_TEXT_UI_TEST
+    const char *mode = "text_ui_test";
+#else
+    const char *mode = "normal";
+#endif
+    char response[512];
+    snprintf(response, sizeof(response),
+             "{\"ok\":true,\"firmware_mode\":\"%s\",\"elf_sha256_prefix\":\"%.32s\","
+             "\"mic_reads\":%u,\"selected_theme\":\"%s\",\"state\":\"%s\",\"audio_stopped\":%s,"
+             "\"capture_active\":%s,\"capture_requested\":%s,"
+             "\"ambient_listening\":%s,\"ambient_segments_sent\":%u,"
+             "\"ambient_upload_failures\":%u,\"button_presses\":%u,\"uptime_ms\":%lld}\n",
+             mode, esp_app_get_elf_sha256_str(), board_mic_reads(), THEMES[s_selected_theme],
+             state_name(s_state), s_audio_stopped ? "true" : "false",
+             s_capture_active ? "true" : "false", s_capture_requested ? "true" : "false",
+             s_ambient_listening ? "true" : "false", gateway_client_ambient_sent(),
+             (unsigned)s_ambient_upload_failures + gateway_client_upload_failures(),
+             (unsigned)s_button_presses, esp_timer_get_time() / 1000);
     httpd_resp_set_type(request, "application/json");
-    return httpd_resp_send(request, response, length);
+    return httpd_resp_sendstr(request, response);
 }
 
 static esp_err_t button_handler(httpd_req_t *request)
@@ -701,7 +781,6 @@ static esp_err_t http_server_start(void)
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
-    (void)event_data;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
@@ -724,7 +803,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
         xEventGroupSetBits(s_wifi_events, BIT0);
         set_state(APP_STATE_IDLE);
         http_server_start();
-        ESP_LOGI(TAG, "Wi-Fi connected");
+        const ip_event_got_ip_t *event = event_data;
+        ESP_LOGI(TAG, "Device HTTP: http://" IPSTR ":%d", IP2STR(&event->ip_info.ip), CONFIG_ICEBREAKER_HTTP_PORT);
     }
 }
 
@@ -790,9 +870,6 @@ void app_main(void)
     ESP_ERROR_CHECK(board_init());
     ESP_ERROR_CHECK(usb_diag_start(camera_capture_callback));
     board_display_status("boot", THEMES[s_selected_theme], s_hint_consent);
-#ifndef ICEBREAKER_TEXT_UI_TEST
-    board_mic_probe();
-#endif
     ESP_ERROR_CHECK(audio_player_init(player_event));
     ESP_ERROR_CHECK(button_init());
 

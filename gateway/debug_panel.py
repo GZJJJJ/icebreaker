@@ -21,7 +21,7 @@ PAGE = Path(__file__).with_name("debug.html")
 EVENTS = {
     "gateway.ready", "session.state", "activity.state", "reply.stage", "reply.metrics",
     "asr.final", "llm.delta", "hint.suggestion", "hint.error", "activity.error", "error",
-    "ambient.final", "ambient.error", "ambient.gap", "ambient.speech",
+    "ambient.final", "ambient.partial", "ambient.error", "ambient.gap", "ambient.speech", "host.topic",
 }
 
 

@@ -7,16 +7,21 @@ import binascii
 import json
 import logging
 import os
+import re
+import secrets
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
+from typing import NamedTuple
 
 from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
 
 from providers import SiliconFlowAsrProvider, SiliconFlowLlmProvider, synthesize_with_fallback
-from activity import Activity
+from activity import Activity, THEMES
 from debug_panel import CAMERA_MAGIC, DebugHub, process_request
+from scene_vision import visible_faces
 
 LOG = logging.getLogger("icebreaker.gateway")
 REPLY_TIMEOUT_SECONDS = 120
@@ -24,6 +29,11 @@ HINT_TIMEOUT_SECONDS = 30
 MAX_CAPTURE_BYTES = 16000 * 2 * 30
 MAX_TTS_BYTES = 900 * 1024
 AMBIENT_MAGIC = b"IBAMBI1\x00"
+WINDOW_MAGIC = b"IBAMBI2\x00"
+ACTIVITY_IDLE_SECONDS = 15 * 60
+SCENE_TIMEOUT_SECONDS = 20
+SCENE_MAX_AGE_SECONDS = 120
+REPLY_GRACE_SECONDS = 0.7
 MAX_AMBIENT_BYTES = 16000 * 2 * 8
 AMBIENT_ASR_TIMEOUT_SECONDS = 20
 DEBUG = DebugHub()
@@ -49,6 +59,21 @@ def encode_event(event: str, **payload: Any) -> str:
 
 
 @dataclass
+class HostOffer:
+    token: str
+    text: str
+    read_aloud: bool
+    created: float
+
+
+class SpeechWindow(NamedTuple):
+    pcm: bytes
+    boundary: str
+    speech_seq: int
+    received: float
+
+
+@dataclass
 class Session:
     state: str = "connected"
     audio: bytearray = field(default_factory=bytearray)
@@ -58,7 +83,15 @@ class Session:
     turn: int = 0
     activity: Activity = field(default_factory=Activity)
     ambient_task: asyncio.Task | None = None
-    ambient_pending: bytes | None = None
+    ambient_pending: SpeechWindow | None = None
+    hosting: bool = False
+    speech_seq: int = 0
+    offer: HostOffer | None = None
+    last_input: float = field(default_factory=time.monotonic)
+    scene_capture: str = ""
+    scene_started: float = 0.0
+    scene_task: asyncio.Task | None = None
+    scene_observation: tuple | None = None
 
 
 async def send_json(ws: ServerConnection, event: str, **payload: Any) -> None:
@@ -67,6 +100,7 @@ async def send_json(ws: ServerConnection, event: str, **payload: Any) -> None:
 
 
 async def cancel_reply(session: Session) -> int:
+    session.offer = None
     started = time.perf_counter()
     if session.reply_task is not None:
         session.reply_task.cancel()
@@ -91,10 +125,36 @@ async def cancel_ambient(session: Session) -> None:
         session.ambient_task = None
 
 
-async def run_ambient(ws: ServerConnection, session: Session, pcm: bytes) -> None:
+async def offer_turn(ws, session, text, *, read_aloud=False):
+    if not session.hosting or session.activity.state != "active":
+        return
+    token = secrets.token_hex(8)
+    session.offer = HostOffer(token, text, read_aloud, time.monotonic())
+    await send_json(ws, "host.offer", token=token, activity_id=session.activity.activity_id,
+                    speech_seq=session.speech_seq, opener=read_aloud)
+
+
+def addressed_request(text):
+    # A quoted mention or ordinary table question must not claim the floor.
+    match = re.fullmatch(r"\s*(?:你好[，,、 ]*)?破冰小子[，,、：:！! ]*(.{2,160})", text.strip())
+    if not match:
+        return None
+    question = match[1].strip()
+    if question.startswith(("说", "刚才说", "刚刚说", "问过", "这个名字")):
+        return None
+    if len(question.strip("，。？！,.?! ")) < 4 or re.search(
+            r"(为什么|怎么|请问|帮我们|给我们|因为|然后|但是|如果)[，。？！,.?! ]*$", question):
+        return None
+    if re.search(r"什么|怎么|为什么|哪|能否|能不能|可不可以|吗[？?。！!]*$|请|推荐|给我们|帮我们|换个话题", question):
+        return question
+    return None
+
+
+async def run_ambient(ws: ServerConnection, session: Session, job: SpeechWindow) -> None:
     activity = session.activity
     activity_id = activity.activity_id
-    while pcm is not None:
+    while job is not None:
+        pcm, kind, speech_seq, received = job
         started = time.perf_counter()
         try:
             async with asyncio.timeout(AMBIENT_ASR_TIMEOUT_SECONDS):
@@ -107,17 +167,25 @@ async def run_ambient(ws: ServerConnection, session: Session, pcm: bytes) -> Non
             if (session.activity is not activity or activity.state != "active" or
                     activity.activity_id != activity_id):
                 return
-            activity.remember_ambient(text)
-            await send_json(ws, "ambient.final", text=text.strip()[:500],
+            if kind != "partial":
+                activity.remember_ambient(text)
+            await send_json(ws, "ambient.partial" if kind == "partial" else "ambient.final",
+                            boundary=kind, text=text.strip()[:500],
                             asr_ms=round((time.perf_counter() - started) * 1000),
                             audio_ms=len(pcm) * 1000 // 32000,
                             ambient_segments=len(activity.ambient))
+            if (kind == "final" and speech_seq == session.speech_seq and
+                    session.ambient_pending is None and (question := addressed_request(text))):
+                await asyncio.sleep(REPLY_GRACE_SECONDS)
+                if (session.speech_seq == speech_seq and session.ambient_pending is None
+                        and time.monotonic() - received <= 8):
+                    await offer_turn(ws, session, question)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             code = "asr_timeout" if isinstance(exc, TimeoutError) else "asr_failed"
             await send_json(ws, "ambient.error", code=code)
-        pcm, session.ambient_pending = session.ambient_pending, None
+        job, session.ambient_pending = session.ambient_pending, None
 
 
 async def accept_ambient(ws: ServerConnection, session: Session, packet: bytes) -> None:
@@ -125,17 +193,31 @@ async def accept_ambient(ws: ServerConnection, session: Session, packet: bytes) 
         return
     if len(packet) < 40 or packet[8:40] != session.activity.activity_id.encode("ascii"):
         return
-    pcm = packet[40:]
+    kind, seq = "final", session.speech_seq
+    if packet.startswith(WINDOW_MAGIC):
+        if len(packet) < 45 or packet[44] > 2:
+            await send_json(ws, "ambient.error", code="invalid_window")
+            return
+        seq = int.from_bytes(packet[40:44], "big")
+        kind = ("final", "partial", "cut")[packet[44]]
+        pcm = packet[45:]
+    else:
+        pcm = packet[40:]
     if not 12800 <= len(pcm) <= MAX_AMBIENT_BYTES or len(pcm) % 2:
         await send_json(ws, "ambient.error", code="invalid_audio")
         return
     await cancel_hint(session)
+    session.last_input = time.monotonic()
+    job = SpeechWindow(pcm, kind, seq, time.monotonic())
     if session.ambient_task is not None and not session.ambient_task.done():
         if session.ambient_pending is not None:
-            await send_json(ws, "ambient.gap", code="asr_backlog")
-        session.ambient_pending = pcm
+            if session.ambient_pending.boundary != "partial":
+                if kind == "partial":
+                    return
+                await send_json(ws, "ambient.gap", code="asr_backlog")
+        session.ambient_pending = job
     else:
-        session.ambient_task = asyncio.create_task(run_ambient(ws, session, pcm))
+        session.ambient_task = asyncio.create_task(run_ambient(ws, session, job))
 
 
 async def generate_hint(session: Session) -> str:
@@ -144,6 +226,12 @@ async def generate_hint(session: Session) -> str:
         "只输出话题本身，最多28个汉字；不要提到安静、尴尬、监测或摄像头，"
         "不询问隐私，不点名，不预设性别、关系或情绪，不用表情。"
     )
+    activity = session.activity
+    if activity.visible_faces is not None and time.monotonic() - activity.observed_at <= SCENE_MAX_AGE_SECONDS:
+        if activity.visible_faces == 2 and activity.scene == "pair":
+            prompt += "这桌确认了双人聊天，请给一个两人都可以分享的小问题。"
+        elif activity.visible_faces >= 3 and activity.scene == "social":
+            prompt += "这桌确认了同桌聊天，请给一个多人可随时加入的话题。"
     if session.mock:
         return "最近有没有一件让你觉得有趣的小事？"
     response = ""
@@ -183,7 +271,8 @@ async def run_hint(ws: ServerConnection, session: Session, silence_ms: int,
         session.hint_task = None
 
 
-async def run_reply(ws: ServerConnection, session: Session, pcm: bytes) -> None:
+async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
+                    transcript: str | None = None, opener: str | None = None) -> None:
     started = time.perf_counter()
     stage_started = started
     timings = {}
@@ -201,23 +290,32 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes) -> None:
     try:
         async with asyncio.timeout(REPLY_TIMEOUT_SECONDS):
             await send_json(ws, "session.state", state="thinking")
-            await progress("asr")
-            if session.mock:
+            if transcript is None and opener is None:
+                await progress("asr")
+            if transcript is not None or opener is not None:
+                recognized = transcript or ""
+            elif session.mock:
                 recognized = "这是一次 Mock 语音输入。"
             else:
                 recognized = await SiliconFlowAsrProvider(
                     load_api_key(),
                     os.getenv("SILICONFLOW_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall"),
                 ).transcribe(pcm)
-            timings["asr"] = round((time.perf_counter() - stage_started) * 1000)
-            await send_json(ws, "asr.final", text=recognized)
-            if not recognized.strip():
+            if transcript is None and opener is None:
+                timings["asr"] = round((time.perf_counter() - stage_started) * 1000)
+            if opener is None:
+                await send_json(ws, "asr.final", text=recognized)
+            if opener is None and not recognized.strip():
                 outcome = "no_speech"
                 await send_json(ws, "error", code="no_speech")
                 return
 
-            await progress("llm")
-            if session.mock:
+            if opener is None:
+                await progress("llm")
+            if opener is not None:
+                response = opener
+                await send_json(ws, "host.topic", text=response)
+            elif session.mock:
                 response = "欢迎来到破冰小子。今天想聊聊什么主题？"
                 timings["llm_first"] = round((time.perf_counter() - stage_started) * 1000)
                 await send_json(ws, "llm.delta", text=response)
@@ -228,7 +326,7 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes) -> None:
                 )
                 if session.activity.state == "active":
                     reply = provider.reply(recognized, history=list(session.activity.history),
-                                           context=session.activity.context())
+                                           context=session.activity.context(recognized))
                 else:
                     reply = provider.reply(recognized)
                 async for delta in reply:
@@ -236,7 +334,8 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes) -> None:
                         timings["llm_first"] = round((time.perf_counter() - stage_started) * 1000)
                     response += delta
                     await send_json(ws, "llm.delta", text=delta)
-            timings["llm"] = round((time.perf_counter() - stage_started) * 1000)
+            if opener is None:
+                timings["llm"] = round((time.perf_counter() - stage_started) * 1000)
             if not response.strip():
                 outcome = "empty_reply"
                 await send_json(ws, "error", code="empty_reply")
@@ -263,7 +362,7 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes) -> None:
                 await asyncio.sleep(0)  # Allow control messages to cancel a long reply.
             await send_json(ws, "tts.end")
             timings["send"] = round((time.perf_counter() - stage_started) * 1000)
-            if session.activity.state == "active":
+            if session.activity.state == "active" and opener is None:
                 session.activity.remember(recognized, response)
                 await send_json(ws, "activity.state", **session.activity.snapshot())
     except asyncio.CancelledError:
@@ -302,11 +401,47 @@ async def append_audio(ws: ServerConnection, session: Session, pcm: bytes) -> No
         session.audio.extend(pcm)
 
 
+def clear_scene(session):
+    session.scene_capture = ""
+    session.scene_observation = None
+    if session.scene_task:
+        session.scene_task.cancel()
+        session.scene_task = None
+
+
+async def inspect_snapshot(ws, session, capture_id, jpeg):
+    try:
+        count = await asyncio.to_thread(visible_faces, jpeg)
+        if session.scene_capture != capture_id or time.monotonic() - session.scene_started > SCENE_TIMEOUT_SECONDS:
+            return
+        if session.activity.state == "active":
+            if session.activity.vision_enabled:
+                session.activity.visible_faces = count
+                session.activity.observed_at = time.monotonic()
+                await send_json(ws, "scene.updated", capture_id=capture_id)
+            return
+        mode = "pair" if count == 2 else "social"
+        session.scene_observation = (capture_id, count, mode, time.monotonic())
+        await send_json(ws, "scene.suggestion", capture_id=capture_id, visible_faces=count, scene=mode)
+    except Exception as exc:
+        LOG.warning("scene analysis failed (%s)", type(exc).__name__)
+        await send_json(ws, "scene.error", capture_id=capture_id, code="vision_unavailable")
+    finally:
+        if session.scene_capture == capture_id:
+            session.scene_capture = ""
+
+
 async def handle_message(ws: ServerConnection, session: Session, message: str | bytes) -> None:
     if isinstance(message, bytes):
         if message.startswith(CAMERA_MAGIC):
-            DEBUG.snapshot(ws, message)
-        elif message.startswith(AMBIENT_MAGIC):
+            if session.scene_capture and message[8:40] == session.scene_capture.encode("ascii"):
+                if (session.scene_task is None and 44 <= len(message) <= 40 + 128 * 1024 and
+                        time.monotonic() - session.scene_started <= SCENE_TIMEOUT_SECONDS):
+                    session.scene_task = asyncio.create_task(inspect_snapshot(
+                        ws, session, session.scene_capture, message[40:]))
+            else:
+                DEBUG.snapshot(ws, message)
+        elif message.startswith((AMBIENT_MAGIC, WINDOW_MAGIC)):
             await accept_ambient(ws, session, message)
         else:
             await append_audio(ws, session, message)
@@ -323,6 +458,35 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         return
 
     event = request.get("event")
+    if event == "ambient.gap" and request.get("code") == "upload_backlog":
+        DEBUG.publish(ws, {"event": "ambient.gap", "code": "upload_backlog"})
+        return
+    if event == "device.ready":
+        session.hosting = request.get("hosting_v2") is True and not request.get("text_ui_test")
+    if event == "scene.cancel":
+        if session.scene_capture and session.scene_capture == request.get("capture_id"):
+            clear_scene(session)
+        return
+    if event == "scene.request":
+        capture_id = request.get("capture_id")
+        active = session.activity.state == "active"
+        allowed = session.activity.vision_enabled and request.get("activity_id") == session.activity.activity_id
+        minimum_interval = 60 if active else 20
+        if (not session.hosting or session.activity.state == "paused" or (active and not allowed) or
+                request.get("consent") is not True or not isinstance(capture_id, str) or
+                not re.fullmatch("[0-9a-f]{32}", capture_id) or
+                (session.scene_started and time.monotonic() - session.scene_started < minimum_interval)):
+            await send_json(ws, "scene.error", capture_id=capture_id, code="capture_unavailable")
+            return
+        clear_scene(session)
+        session.scene_capture = capture_id
+        session.scene_started = time.monotonic()
+        await send_json(ws, "scene.capture", capture_id=capture_id)
+        return
+    if event == "camera.capture.error" and session.scene_capture and request.get("capture_id") == session.scene_capture:
+        clear_scene(session)
+        await send_json(ws, "scene.error", capture_id=request["capture_id"], code="capture_failed")
+        return
     if event in {"device.ready", "camera.capture.started", "camera.capture.error", "camera.snapshot"}:
         DEBUG.incoming(ws, request)
         return
@@ -337,8 +501,29 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         await cancel_ambient(session)
         session.activity.end()
         session.activity = activity
+        observation = session.scene_observation
+        if (observation and request.get("scene_confirmation") == observation[0] and
+                activity.scene == observation[2] and time.monotonic() - observation[3] <= SCENE_MAX_AGE_SECONDS):
+            _, activity.visible_faces, _, activity.observed_at = observation
+        clear_scene(session)
+        session.speech_seq = 0
+        session.last_input = time.monotonic()
         session.state = "idle"
         await send_json(ws, "activity.state", **activity.snapshot())
+        await offer_turn(ws, session, activity.snapshot()["opener"], read_aloud=True)
+    elif event == "activity.next":
+        if (session.activity.state != "active" or request.get("activity_id") != session.activity.activity_id):
+            await send_json(ws, "activity.error", code="invalid_activity_state")
+            return
+        await cancel_reply(session)
+        await cancel_ambient(session)
+        await cancel_hint(session)
+        session.state = "idle"
+        session.last_input = time.monotonic()
+        themes = list(THEMES)
+        session.activity.theme = themes[(themes.index(session.activity.theme) + 1) % len(themes)]
+        await send_json(ws, "activity.state", **session.activity.snapshot())
+        await offer_turn(ws, session, session.activity.snapshot()["opener"], read_aloud=True)
     elif event in {"activity.pause", "activity.resume", "activity.end", "activity.get"}:
         if event == "activity.get":
             await send_json(ws, "activity.state", **session.activity.snapshot())
@@ -350,12 +535,28 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         await cancel_reply(session)
         await cancel_hint(session)
         await cancel_ambient(session)
+        clear_scene(session)
+        session.last_input = time.monotonic()
         if event == "activity.end":
             session.activity.end()
         else:
+            session.activity.vision_enabled = False
+            session.activity.visible_faces = None
             session.activity.state = "paused" if event == "activity.pause" else "active"
             session.activity.renew_capture_id()
         session.state = "idle"
+        await send_json(ws, "activity.state", **session.activity.snapshot())
+    elif event == "activity.vision.set":
+        enabled = request.get("enabled")
+        if (session.activity.state != "active" or type(enabled) is not bool or
+                request.get("activity_id") != session.activity.activity_id or
+                (enabled and request.get("consent") is not True)):
+            await send_json(ws, "activity.error", code="invalid_vision_permission")
+            return
+        clear_scene(session)
+        session.activity.vision_enabled = enabled
+        session.activity.visible_faces = None
+        await cancel_hint(session)
         await send_json(ws, "activity.state", **session.activity.snapshot())
     elif event == "activity.hints.set":
         if session.activity.state not in {"active", "paused"} or not isinstance(request.get("enabled"), bool):
@@ -364,10 +565,27 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         await cancel_hint(session)
         session.activity.hints_enabled = request["enabled"]
         await send_json(ws, "activity.state", **session.activity.snapshot())
+    elif event == "host.accept":
+        offer = session.offer
+        if (not offer or request.get("token") != offer.token or time.monotonic() - offer.created > 5
+                or request.get("activity_id") != session.activity.activity_id
+                or session.activity.state != "active" or session.state not in {"idle", "interrupted"}):
+            await send_json(ws, "host.expired", token=request.get("token"))
+            return
+        session.offer = None
+        await cancel_hint(session)
+        session.state = "thinking"
+        session.turn += 1
+        await send_json(ws, "session.state", state="listening", session_id=offer.token)
+        session.reply_task = asyncio.create_task(run_reply(
+            ws, session, b"", opener=offer.text if offer.read_aloud else None,
+            transcript=None if offer.read_aloud else offer.text))
     elif event == "session.start":
+        clear_scene(session)
         if session.activity.state in {"paused", "ended"}:
             await send_json(ws, "activity.error", code="activity_not_active")
             return
+        session.last_input = time.monotonic()
         cancel_ms = await cancel_reply(session)
         await cancel_hint(session)
         await cancel_ambient(session)
@@ -401,6 +619,7 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
             session.state = "thinking"
             session.reply_task = asyncio.create_task(run_reply(ws, session, pcm))
     elif event == "session.interrupt":
+        clear_scene(session)
         cancel_ms = await cancel_reply(session)
         await cancel_hint(session)
         await cancel_ambient(session)
@@ -408,6 +627,7 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         LOG.info("turn.interrupt connection=%x turn=%d cancel_ms=%d", id(session), session.turn, cancel_ms)
         await send_json(ws, "session.state", state=session.state, cancel_ms=cancel_ms)
     elif event == "session.end":
+        clear_scene(session)
         await cancel_reply(session)
         await cancel_hint(session)
         await cancel_ambient(session)
@@ -423,6 +643,9 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         correlation = {} if request_id is None else {"request_id": request_id}
         if session.activity.state != "active" or not session.activity.hints_enabled:
             await send_json(ws, "hint.error", code="hints_not_enabled", **correlation)
+        elif (session.activity.visible_faces == 0 and
+              time.monotonic() - session.activity.observed_at <= SCENE_MAX_AGE_SECONDS):
+            await send_json(ws, "hint.error", code="no_visible_participants", **correlation)
         elif not isinstance(silence_ms, int) or silence_ms < 0 or silence_ms > 3600000:
             await send_json(ws, "hint.error", code="invalid_silence", **correlation)
         elif (session.reply_task is not None and not session.reply_task.done()) or session.hint_task is not None:
@@ -434,6 +657,9 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
     elif event == "ambient.speech":
         if (session.activity.state == "active" and
                 request.get("activity_id") == session.activity.activity_id):
+            session.offer = None
+            seq = request.get("speech_seq", 0)
+            session.speech_seq = seq if type(seq) is int else 0
             await cancel_hint(session)
             await send_json(ws, "ambient.speech")
     else:
@@ -445,10 +671,34 @@ async def connection_handler(ws: ServerConnection) -> None:
     session.mock = os.getenv("ICEBREAKER_MOCK", "1").lower() not in {"0", "false", "no"}
     DEBUG.register(ws, session.mock)
     try:
-        await send_json(ws, "gateway.ready", protocol=1, mock=session.mock)
-        async for message in ws:
+        await send_json(ws, "gateway.ready", protocol=1, mock=session.mock, hosting_v2=True)
+        while True:
+            deadlines = []
+            if session.activity.state in {"active", "paused"}:
+                deadlines.append(session.last_input + ACTIVITY_IDLE_SECONDS)
+            if session.scene_capture:
+                deadlines.append(session.scene_started + SCENE_TIMEOUT_SECONDS)
+            if session.scene_observation:
+                deadlines.append(session.scene_observation[3] + SCENE_MAX_AGE_SECONDS)
+            timeout = min(deadlines) - time.monotonic() if deadlines else None
+            try:
+                message = await asyncio.wait_for(ws.recv(), timeout)
+            except TimeoutError:
+                now = time.monotonic()
+                if ((session.scene_capture and now >= session.scene_started + SCENE_TIMEOUT_SECONDS) or
+                        (session.scene_observation and now >= session.scene_observation[3] + SCENE_MAX_AGE_SECONDS)):
+                    expired_id = session.scene_capture or session.scene_observation[0]
+                    clear_scene(session)
+                    await send_json(ws, "scene.error", capture_id=expired_id, code="scene_expired")
+                if (session.activity.state in {"active", "paused"} and
+                        now >= session.last_input + ACTIVITY_IDLE_SECONDS):
+                    await handle_message(ws, session, '{"event":"activity.end"}')
+                continue
             await handle_message(ws, session, message)
+    except ConnectionClosed:
+        pass
     finally:
+        clear_scene(session)
         await cancel_reply(session)
         await cancel_hint(session)
         await cancel_ambient(session)
@@ -463,19 +713,20 @@ async def route_connection(ws: ServerConnection) -> None:
         await connection_handler(ws)
 
 
-async def run(host: str, port: int) -> None:
-    async with serve(route_connection, host, port, process_request=process_request):
-        LOG.info("Gateway listening on ws://%s:%d", host, port)
+async def run(host: str | list[str], port: int) -> None:
+    async with serve(route_connection, host, port, process_request=process_request) as listener:
+        addresses = [str(sock.getsockname()[0]) for sock in listener.sockets]
+        LOG.info("Gateway listening on port %d at %s", port, ", ".join(addresses))
         await asyncio.Future()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", action="append", help="Listen address. Repeat to bind multiple interfaces.")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    asyncio.run(run(args.host, args.port))
+    asyncio.run(run(args.host or "127.0.0.1", args.port))
 
 
 if __name__ == "__main__":

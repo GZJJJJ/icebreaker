@@ -3,7 +3,7 @@
 #include "board_font.h"
 #include "display_text.h"
 
-#include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -57,6 +57,7 @@ static i2s_chan_handle_t s_i2s_tx;
 static i2s_chan_handle_t s_i2s_rx;
 static esp_lcd_panel_handle_t s_lcd_panel;
 static esp_codec_dev_handle_t s_codec;
+static atomic_uint s_mic_reads;
 static SemaphoreHandle_t s_lcd_mutex;
 static SemaphoreHandle_t s_lcd_done;
 static uint16_t *s_lcd_frame;
@@ -351,7 +352,7 @@ static esp_err_t lcd_init(void)
 
 esp_err_t board_display_status(const char *status, const char *theme, bool hints_enabled)
 {
-    return board_display_hint(status, theme, hints_enabled, false, NULL);
+    return board_display_hint(status, theme, hints_enabled, false, NULL, false, "同桌", "", false, false);
 }
 
 extern const uint8_t display_font[] asm("_binary_icebreaker_text16_bin_start");
@@ -376,7 +377,8 @@ static void lcd_dynamic_text(const char *text, int x, int y, uint16_t color)
 }
 
 esp_err_t board_display_hint(const char *status, const char *theme, bool hints_enabled,
-                             bool activity_active, const uint16_t *hint_text)
+                             bool activity_active, const uint16_t *hint_text, bool suggestion,
+                             const char *scene, const char *scene_feedback, bool vision, bool listening_now)
 {
     if (s_lcd_panel == NULL || s_lcd_mutex == NULL || s_lcd_frame == NULL || status == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -409,7 +411,8 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
     }
     const uint16_t background = rgb565(10, 18, 32);
     lcd_fill(background);
-    const bool has_hint = activity_active && hints_enabled && hint_text != NULL && hint_text[0];
+    const bool has_card = activity_active && hint_text != NULL && hint_text[0];
+    const bool has_hint = has_card && suggestion && hints_enabled;
     if (has_hint) accent = rgb565(255, 210, 70);
     lcd_rect(0, 0, LCD_WIDTH, 4, accent);
     lcd_rect(12, 42, 296, 144, rgb565(22, 36, 55));
@@ -452,10 +455,14 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
     else if (theme != NULL && strcmp(theme, "general") == 0) { theme_glyphs = theme_general; theme_count = 4; }
     lcd_text_zh(title, 4, 16, 12, 1, rgb565(220, 235, 245));
     lcd_text_zh(theme_glyphs, theme_count, 232, 12, 1, rgb565(150, 170, 190));
-    if (has_hint) {
-        lcd_dynamic_text("新话题 · 仅文字提示", 24, 49, accent);
+    lcd_dynamic_text(scene, 152, 12, accent);
+    if (activity_active) lcd_dynamic_text(vision ? "镜开" : "镜关", 98, 12, accent);
+    if (has_card) {
+        lcd_dynamic_text(has_hint ? "新话题 · 仅文字提示" : "当前话题 · K1 换题", 24, 49, accent);
         uint16_t foreground = rgb565(241, 245, 250);
-        display_text_layout(hint_text, 24, 77, 272, 5, lcd_dynamic_glyph, &foreground);
+        display_text_layout(hint_text, 24, 77, 272, has_hint ? 5 : 3, lcd_dynamic_glyph, &foreground);
+        if (!has_hint) lcd_dynamic_text(vision ? "每分钟拍照中·长按双键关闭" :
+            "长按K1+K2授权每分钟本机数脸", 18, 155, accent);
     } else {
         lcd_text_zh(label, label_count, 24, 60, 2, accent);
         lcd_dynamic_text(strcmp(status, "hosting") == 0 ? "你们自由聊，我在旁边。" :
@@ -464,21 +471,25 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
                          strcmp(status, "thinking") == 0 ? "正在处理，请稍候" :
                          strcmp(status, "speaking") == 0 ? "按 K0 可立即打断" :
                          "加入前请告知语音云端处理", 24, 107, rgb565(220, 235, 245));
-        lcd_dynamic_text(hints_enabled ? "轻提示已开启 · 长按 K1 关闭" : "轻提示已关闭 · 长按 K1 开启",
+        lcd_dynamic_text(!activity_active && strcmp(status, "paused") != 0 ?
+                         "全员许可后长K2拍一张数脸" :
+                         hints_enabled ? "长K1关闭轻提示" : "长K1开启轻提示",
                          24, 157, rgb565(150, 170, 190));
     }
 #ifdef ICEBREAKER_TEXT_UI_TEST
     lcd_dynamic_text("文字验收 · 不采音、不播音", 16, 193, rgb565(182, 196, 212));
 #else
-    lcd_dynamic_text(activity_active && strcmp(status, "hosting") == 0 ? "聆听中 · 语音上传云端" :
-                     activity_active ? "旁听暂时停止" : "未加入或已暂停 · 不旁听",
+    lcd_dynamic_text(strcmp(status, "listening") == 0 ? "录音上传中·再按K0结束本轮" :
+                     activity_active && listening_now ? "云端转写·长K1提示 长K2暂停" :
+                     activity_active ? "旁听暂时停止" : strcmp(status, "paused") == 0 ?
+                     "已暂停·长K2恢复 短K2结束" : scene_feedback,
                       16, 193, rgb565(182, 196, 212));
 #endif
     lcd_text("K0", 16, 220, 1, rgb565(150, 170, 190));
     lcd_text_zh(talk, 2, 36, 217, 1, rgb565(150, 170, 190));
     lcd_text("K1", 116, 220, 1, rgb565(150, 170, 190));
     if (has_hint) lcd_dynamic_text("收起", 136, 217, accent);
-    else if (activity_active) lcd_dynamic_text("长按", 136, 217, rgb565(150, 170, 190));
+    else if (activity_active) lcd_dynamic_text("换题", 136, 217, rgb565(150, 170, 190));
     else lcd_text_zh(topic, 2, 136, 217, 1, rgb565(150, 170, 190));
     lcd_text("K2", 225, 220, 1, rgb565(245, 190, 90));
     lcd_text_zh(activity_active || strcmp(status, "paused") == 0 ? end : join,
@@ -608,47 +619,6 @@ static esp_err_t audio_init(void)
     return ESP_OK;
 }
 
-esp_err_t board_mic_probe(void)
-{
-    if (s_codec == NULL) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    enum { SAMPLE_RATE = 24000, DURATION_MS = 500 };
-    const size_t frames = SAMPLE_RATE * DURATION_MS / 1000;
-    const size_t bytes = frames * sizeof(int16_t);
-    int16_t *buffer = calloc(1, bytes);
-    if (buffer == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_codec_dev_set_out_mute(s_codec, true);
-    xl9555_set_speaker(false);
-    const int result = esp_codec_dev_read(s_codec, buffer, bytes);
-    if (result != ESP_CODEC_DEV_OK) {
-        free(buffer);
-        ESP_LOGW(TAG, "microphone read failed: %d", result);
-        return ESP_FAIL;
-    }
-    ESP_LOGI(TAG, "mic raw: %d %d %d %d %d %d %d %d",
-             buffer[0], buffer[1], buffer[2], buffer[3],
-             buffer[4], buffer[5], buffer[6], buffer[7]);
-
-    double sum = 0;
-    int16_t peak = 0;
-    for (size_t frame = 0; frame < frames; ++frame) {
-        const int16_t value = buffer[frame];
-        sum += (double)value * value;
-        const int16_t magnitude = value < 0 ? (int16_t)-value : value;
-        if (magnitude > peak) {
-            peak = magnitude;
-        }
-    }
-    free(buffer);
-
-    ESP_LOGI(TAG, "mic: rms=%d peak=%d", (int)(sqrt(sum / frames) + 0.5), peak);
-    return ESP_OK;
-}
-
 esp_err_t board_init(void)
 {
     ESP_RETURN_ON_ERROR(xl9555_init(), TAG, "XL9555 initialization failed");
@@ -657,13 +627,18 @@ esp_err_t board_init(void)
     return ESP_OK;
 }
 
+unsigned board_mic_reads(void)
+{
+    return atomic_load(&s_mic_reads);
+}
+
 esp_err_t board_read_audio(int16_t *samples, size_t sample_count)
 {
     if (s_codec == NULL || samples == NULL || sample_count == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    esp_codec_dev_set_out_mute(s_codec, true);
-    xl9555_set_speaker(false);
+    // The player owns output mute. An in-flight RX read must not mute a new opener.
+    atomic_fetch_add(&s_mic_reads, 1);
     return esp_codec_dev_read(s_codec, samples,
                               sample_count * sizeof(int16_t)) == ESP_CODEC_DEV_OK
                ? ESP_OK

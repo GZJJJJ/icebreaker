@@ -9,6 +9,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "esp_websocket_client.h"
 #include "mbedtls/base64.h"
 #include "freertos/semphr.h"
@@ -30,7 +31,31 @@ static const char *THEMES[] = {"travel", "film", "reading", "general"};
 static const char *s_activity_scene = "social";
 static unsigned s_history_turns;
 static hint_state_t s_hint;
+static uint16_t s_topic[DISPLAY_TEXT_MAX + 1];
+static const char *const SCENES[] = {"social", "pair", "meeting", "date"};
+static atomic_uint s_selected_scene;
+static char s_scene_request[33];
+static bool s_camera_armed;
+static atomic_int s_scene_status; // Manual, pending, suggested, or inconclusive.
+static int64_t s_scene_requested_at; // Protected by s_gate.
+static unsigned s_speech_seq;
+static bool s_allow_opener;
+static atomic_bool s_supports_hosting;
+static atomic_bool s_host_turn;
+static atomic_bool s_vision_enabled;
+static atomic_bool s_vision_requested;
+static atomic_bool s_capture_blocked;
+static atomic_bool s_join_or_resume;
 static SemaphoreHandle_t s_gate;
+typedef struct {
+    uint8_t *packet;
+    size_t length;
+    bool partial;
+} ambient_upload_t;
+static ambient_upload_t s_next_upload;
+static TaskHandle_t s_uploader;
+static atomic_uint s_windows_sent, s_upload_failures;
+static bool s_report_gap;
 static void (*s_callback)(gateway_event_t event);
 static unsigned s_turn;
 static char s_session_id[32];
@@ -136,6 +161,14 @@ static bool tts_buffer_append(const uint8_t *data, size_t length)
 
 static void cancel_locked(void)
 {
+    free(s_next_upload.packet);
+    s_next_upload = (ambient_upload_t){0};
+    s_report_gap = false;
+    s_scene_request[0] = 0;
+    s_scene_status = 0;
+    s_allow_opener = false;
+    s_host_turn = false;
+    ++s_speech_seq;
     hint_state_clear(&s_hint);
     s_accept_reply = false;
     s_awaiting_start = false;
@@ -191,6 +224,11 @@ static void handle_json(cJSON *root)
         return;
     }
     if (strcmp(name->valuestring, "gateway.ready") == 0) {
+        s_vision_enabled = false;
+        s_vision_requested = false;
+        s_join_or_resume = false;
+        s_capture_blocked = false;
+        s_supports_hosting = cJSON_IsTrue(cJSON_GetObjectItem(root, "hosting_v2"));
         s_activity_state = ACTIVITY_NONE;
         s_activity_pending = false;
         s_history_turns = 0;
@@ -200,9 +238,63 @@ static void handle_json(cJSON *root)
 #ifdef ICEBREAKER_TEXT_UI_TEST
         gateway_client_send_event("{\"event\":\"device.ready\",\"camera_capture\":true,\"ambient_context\":false,\"text_ui_test\":true}");
 #else
-        gateway_client_send_event("{\"event\":\"device.ready\",\"camera_capture\":true,\"ambient_context\":true}");
+        gateway_client_send_event("{\"event\":\"device.ready\",\"camera_capture\":true,\"ambient_context\":true,\"hosting_v2\":true}");
 #endif
         notify(GATEWAY_READY);
+        return;
+    }
+    if (strcmp(name->valuestring, "scene.capture") == 0 || strcmp(name->valuestring, "scene.updated") == 0 ||
+        strcmp(name->valuestring, "scene.suggestion") == 0 || strcmp(name->valuestring, "scene.error") == 0) {
+        const cJSON *id = cJSON_GetObjectItem(root, "capture_id");
+        if (!s_scene_request[0] || !cJSON_IsString(id) || strcmp(id->valuestring, s_scene_request) ||
+            s_activity_pending || (s_activity_state == ACTIVITY_ACTIVE && (!s_vision_enabled || s_capture_blocked)) ||
+            s_activity_state == ACTIVITY_PAUSED) return;
+        if (strcmp(name->valuestring, "scene.capture") == 0) {
+            if (!s_camera_armed || esp_timer_get_time() - s_scene_requested_at > 20000000) return;
+            s_camera_armed = false;
+            if (usb_diag_request_capture(s_scene_request) == ESP_OK) return;
+            s_scene_status = 3;
+        } else if (s_activity_state == ACTIVITY_ACTIVE) {
+            s_scene_request[0] = 0;
+            s_scene_status = 0;
+        } else {
+            const cJSON *count = cJSON_GetObjectItem(root, "visible_faces");
+            bool was_suggested = s_scene_status == 2;
+            s_scene_status = cJSON_IsNumber(count) && count->valueint >= 2 ? 2 : 3;
+            if (s_scene_status == 2) s_selected_scene = count->valueint == 2 ? 1 : 0;
+            else if (was_suggested) s_selected_scene = 0;
+        }
+        notify(GATEWAY_DISPLAY_CHANGED);
+        return;
+    }
+    if (strcmp(name->valuestring, "host.offer") == 0) {
+        const cJSON *id = cJSON_GetObjectItem(root, "activity_id");
+        const cJSON *token = cJSON_GetObjectItem(root, "token");
+        const cJSON *seq = cJSON_GetObjectItem(root, "speech_seq");
+        const bool opener = cJSON_IsTrue(cJSON_GetObjectItem(root, "opener"));
+        if (!cJSON_IsString(id) || strcmp(id->valuestring, s_activity_id) ||
+            !cJSON_IsString(token) || strlen(token->valuestring) != 16 ||
+            strspn(token->valuestring, "0123456789abcdef") != 16 ||
+            s_activity_state != ACTIVITY_ACTIVE || s_capture_blocked || s_activity_pending || s_awaiting_start ||
+            s_upload_enabled || s_accept_reply || audio_player_busy() ||
+            (opener ? !s_allow_opener : !cJSON_IsNumber(seq) || seq->valuedouble != s_speech_seq)) return;
+        s_allow_opener = false;
+        snprintf(s_session_id, sizeof(s_session_id), "%s", token->valuestring);
+        char request[144];
+        snprintf(request, sizeof(request), "{\"event\":\"host.accept\",\"token\":\"%s\",\"activity_id\":\"%s\"}",
+                 s_session_id, s_activity_id);
+        s_awaiting_start = gateway_client_send_event(request) == ESP_OK;
+        s_host_turn = s_awaiting_start;
+        if (s_host_turn) notify(GATEWAY_THINKING);
+        return;
+    }
+    if (strcmp(name->valuestring, "host.expired") == 0) {
+        const cJSON *token = cJSON_GetObjectItem(root, "token");
+        if (cJSON_IsString(token) && !strcmp(token->valuestring, s_session_id)) {
+            s_awaiting_start = false;
+            s_host_turn = false;
+            notify(GATEWAY_IDLE);
+        }
         return;
     }
     if (strcmp(name->valuestring, "activity.state") == 0 && cJSON_IsString(state)) {
@@ -220,15 +312,22 @@ static void handle_json(cJSON *root)
             }
         }
         const cJSON *scene = cJSON_GetObjectItemCaseSensitive(root, "scene");
-        const char *scenes[] = {"social", "date", "meeting"};
         if (cJSON_IsString(scene)) {
-            for (int i = 0; i < 3; ++i) {
-                if (strcmp(scene->valuestring, scenes[i]) == 0) s_activity_scene = scenes[i];
+            for (int i = 0; i < 4; ++i) {
+                if (strcmp(scene->valuestring, SCENES[i]) == 0) {
+                    s_activity_scene = SCENES[i];
+                    s_selected_scene = i;
+                }
             }
         }
         const cJSON *history = cJSON_GetObjectItemCaseSensitive(root, "history_turns");
         s_history_turns = cJSON_IsNumber(history) && history->valueint >= 0 ? history->valueint : 0;
         const cJSON *hints = cJSON_GetObjectItemCaseSensitive(root, "hints_enabled");
+        if (s_join_or_resume && s_activity_state == ACTIVITY_ACTIVE) {
+            s_capture_blocked = false;
+            s_join_or_resume = false;
+        }
+        s_vision_enabled = s_vision_requested && cJSON_IsTrue(cJSON_GetObjectItem(root, "camera_enabled")) && !s_capture_blocked;
         s_hints_enabled = cJSON_IsTrue(hints);
         const cJSON *activity_id = cJSON_GetObjectItemCaseSensitive(root, "activity_id");
         s_activity_id[0] = '\0';
@@ -239,8 +338,16 @@ static void handle_json(cJSON *root)
         s_activity_pending = false;
         hint_state_clear(&s_hint);
         s_reply_stage = "idle";
-        if (s_activity_state == ACTIVITY_PAUSED || s_activity_state == ACTIVITY_ENDED)
+        const cJSON *topic = cJSON_GetObjectItem(root, "opener");
+        display_text_decode(s_topic, s_activity_state == ACTIVITY_ACTIVE && cJSON_IsString(topic)
+                            ? topic->valuestring : NULL);
+        if (s_activity_state == ACTIVITY_PAUSED || s_activity_state == ACTIVITY_ENDED) {
+            s_vision_requested = false;
+            s_capture_blocked = true;
             usb_diag_cancel_capture();
+            cancel_locked();
+            notify(GATEWAY_INTERRUPTED);
+        }
         notify(GATEWAY_ACTIVITY_CHANGED);
         return;
     }
@@ -252,7 +359,7 @@ static void handle_json(cJSON *root)
             !cJSON_IsString(suggestion)) return;
         if (!hint_state_accept(&s_hint, s_hint.request_id, suggestion->valuestring)) return;
         s_reply_stage = "hint_ready";
-        notify(GATEWAY_ACTIVITY_CHANGED);
+        notify(GATEWAY_DISPLAY_CHANGED);
         return;
     }
     if (strcmp(name->valuestring, "hint.error") == 0) {
@@ -262,14 +369,15 @@ static void handle_json(cJSON *root)
     }
     if (strcmp(name->valuestring, "ambient.speech") == 0) {
         hint_state_clear(&s_hint);
-        notify(GATEWAY_ACTIVITY_CHANGED);
+        notify(GATEWAY_DISPLAY_CHANGED);
         return;
     }
     if (strcmp(name->valuestring, "camera.capture") == 0) {
         const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "capture_id");
         const cJSON *consent = cJSON_GetObjectItemCaseSensitive(root, "consent");
         if (!cJSON_IsTrue(consent) || !cJSON_IsString(id)) return;
-        if (usb_diag_request_capture(id->valuestring) == ESP_OK) {
+        if (s_activity_state != ACTIVITY_PAUSED && !(s_activity_state == ACTIVITY_ACTIVE && s_capture_blocked) && !s_activity_pending &&
+            usb_diag_request_capture(id->valuestring) == ESP_OK) {
             char response[128];
             snprintf(response, sizeof(response), "{\"event\":\"camera.capture.started\",\"capture_id\":\"%.32s\"}", id->valuestring);
             gateway_client_send_event(response);
@@ -285,6 +393,7 @@ static void handle_json(cJSON *root)
         return;
     }
     if (strcmp(name->valuestring, "activity.error") == 0) {
+        s_join_or_resume = false;
         s_activity_pending = false;
         strlcpy(s_last_error, "activity_rejected", sizeof(s_last_error));
         fail_reply();
@@ -305,6 +414,7 @@ static void handle_json(cJSON *root)
         } else if (s_accept_reply && strcmp(state->valuestring, "thinking") == 0) {
             notify(GATEWAY_THINKING);
         } else if (s_accept_reply && strcmp(state->valuestring, "idle") == 0) {
+            s_host_turn = false;
             s_accept_reply = false;
             s_upload_enabled = false;
             tts_buffer_reset();
@@ -313,6 +423,10 @@ static void handle_json(cJSON *root)
         } else if (s_accept_reply && strcmp(state->valuestring, "interrupted") == 0) {
             cancel_locked();
             notify(GATEWAY_INTERRUPTED);
+        } else if (!s_awaiting_start && !strcmp(state->valuestring, "idle") &&
+                   !strcmp(s_reply_stage, "error") && s_activity_state == ACTIVITY_ACTIVE) {
+            // End of a failed cloud turn. Keep its diagnostic but resume table listening.
+            notify(GATEWAY_IDLE);
         }
         return;
     }
@@ -422,6 +536,7 @@ static void gateway_event_handler(void *arg, esp_event_base_t event_base,
         return;
     }
     if (event_id == WEBSOCKET_EVENT_DISCONNECTED || event_id == WEBSOCKET_EVENT_CLOSED) {
+        s_selected_scene = 0;
         s_connected = false;
         s_activity_state = ACTIVITY_NONE;
         s_activity_pending = false;
@@ -484,6 +599,33 @@ static void gateway_event_handler(void *arg, esp_event_base_t event_base,
     cJSON_Delete(root);
 }
 
+static void upload_task(void *arg)
+{
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        xSemaphoreTake(s_gate, portMAX_DELAY);
+        ambient_upload_t job = s_next_upload;
+        s_next_upload = (ambient_upload_t){0};
+        bool gap = s_report_gap;
+        s_report_gap = false;
+        bool valid = job.packet && s_connected && !s_upload_enabled && !s_capture_blocked && !s_activity_pending &&
+                     s_activity_state == ACTIVITY_ACTIVE && !memcmp(job.packet + 8, s_activity_id, 32);
+        xSemaphoreGive(s_gate);
+        if (valid) {
+            if (gap) gateway_client_send_event("{\"event\":\"ambient.gap\",\"code\":\"upload_backlog\"}");
+            int sent = esp_websocket_client_send_bin(s_client, (const char *)job.packet, job.length,
+                                                     pdMS_TO_TICKS(1000));
+            if (sent != (int)job.length) s_upload_failures++;
+            else if (!job.partial) s_windows_sent++;
+        }
+        free(job.packet);
+    }
+}
+
+unsigned gateway_client_ambient_sent(void) { return s_windows_sent; }
+unsigned gateway_client_upload_failures(void) { return s_upload_failures; }
+
 esp_err_t gateway_client_start(void (*callback)(gateway_event_t event))
 {
     s_callback = callback;
@@ -508,6 +650,8 @@ esp_err_t gateway_client_start(void (*callback)(gateway_event_t event))
     if (s_client == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    if (xTaskCreate(upload_task, "ambient_send", 4096, NULL, 6, &s_uploader) != pdPASS)
+        return ESP_ERR_NO_MEM;
     ESP_RETURN_ON_ERROR(esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY,
                                                        gateway_event_handler, NULL),
                         TAG, "register WebSocket handler failed");
@@ -516,11 +660,16 @@ esp_err_t gateway_client_start(void (*callback)(gateway_event_t event))
 
 esp_err_t gateway_client_begin_turn(void)
 {
-    if (!s_connected || audio_player_busy() || s_activity_pending ||
+    if (!s_connected || audio_player_busy() || s_activity_pending || s_capture_blocked ||
         s_activity_state == ACTIVITY_PAUSED || s_activity_state == ACTIVITY_ENDED) {
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_gate, portMAX_DELAY);
+    usb_diag_cancel_capture();
+    s_scene_request[0] = 0;
+    s_scene_status = 0;
+    s_allow_opener = false;
+    s_host_turn = false;
     tts_buffer_reset();
     memset(s_timings_ms, 0, sizeof(s_timings_ms));
     s_last_error[0] = '\0';
@@ -555,13 +704,77 @@ bool gateway_client_hint_ready(void)
     return ready;
 }
 
-void gateway_client_copy_hint(uint16_t text[81])
+bool gateway_client_copy_card(uint16_t text[81])
 {
     text[0] = 0;
-    if (s_gate == NULL) return;
+    if (s_gate == NULL) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
-    memcpy(text, s_hint.text, sizeof(s_hint.text));
+    bool has_hint = hint_state_ready(&s_hint);
+    memcpy(text, has_hint ? s_hint.text : s_topic, sizeof(s_topic));
     xSemaphoreGive(s_gate);
+    return has_hint;
+}
+
+const char *gateway_client_selected_scene(void) { return SCENES[s_selected_scene]; }
+const char *gateway_client_scene_note(void)
+{
+    static const char *const modes[] = {"同桌", "双人", "会议", "约会"};
+    return modes[s_selected_scene];
+}
+
+void gateway_client_cycle_scene(void)
+{
+    if (!s_gate) return;
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    s_selected_scene = (s_selected_scene + 1) % 4;
+    s_scene_request[0] = 0;
+    s_scene_status = 0;
+    usb_diag_cancel_capture();
+    xSemaphoreGive(s_gate);
+}
+
+void gateway_client_request_scene(void)
+{
+    if (!s_connected || !s_gate || !s_supports_hosting) { s_scene_status = 3; return; }
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    bool active = s_activity_state == ACTIVITY_ACTIVE;
+    int64_t interval = active ? 60000000LL : 20000000LL;
+    if (!s_activity_pending && s_activity_state != ACTIVITY_PAUSED &&
+        (!active || (s_vision_enabled && !s_capture_blocked)) &&
+        (!s_scene_requested_at || esp_timer_get_time() - s_scene_requested_at >= interval)) {
+        for (int i = 0; i < 4; ++i)
+            snprintf(s_scene_request + 8*i, 9, "%08x", (unsigned)esp_random());
+        char request[160];
+        snprintf(request, sizeof(request), "{\"event\":\"scene.request\",\"capture_id\":\"%s\",\"activity_id\":\"%s\",\"consent\":true}",
+                 s_scene_request, active ? s_activity_id : "");
+        s_scene_status = gateway_client_send_event(request) == ESP_OK ? 1 : 3;
+        s_camera_armed = s_scene_status == 1;
+        s_scene_requested_at = esp_timer_get_time();
+    }
+    xSemaphoreGive(s_gate);
+}
+
+const char *gateway_client_scene_feedback(void)
+{
+    static const char *const notes[] = {"长K1选模式", "识别中", "建议·可改", "请手动选"};
+    return notes[s_scene_status];
+}
+
+bool gateway_client_cancel_scene(void)
+{
+    if (!s_gate) return false;
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    bool pending = s_scene_status == 1 && s_scene_request[0] && s_activity_state != ACTIVITY_ACTIVE;
+    if (pending) {
+        char request[100];
+        snprintf(request, sizeof(request), "{\"event\":\"scene.cancel\",\"capture_id\":\"%s\"}", s_scene_request);
+        s_scene_request[0] = 0;
+        s_scene_status = 0;
+        usb_diag_cancel_capture();
+        gateway_client_send_event(request);
+    }
+    xSemaphoreGive(s_gate);
+    return pending;
 }
 
 void gateway_client_hint_dismiss(void)
@@ -570,15 +783,43 @@ void gateway_client_hint_dismiss(void)
     xSemaphoreTake(s_gate, portMAX_DELAY);
     hint_state_clear(&s_hint);
     xSemaphoreGive(s_gate);
-    notify(GATEWAY_ACTIVITY_CHANGED);
+    notify(GATEWAY_DISPLAY_CHANGED);
 }
 bool gateway_client_hints_enabled(void) { return s_hints_enabled; }
+bool gateway_client_host_turn(void) { return s_host_turn; }
+bool gateway_client_vision_enabled(void) { return s_vision_enabled; }
+void gateway_client_block_capture(void)
+{
+    s_capture_blocked = true;
+    s_join_or_resume = false;
+    s_vision_enabled = false;
+    s_vision_requested = false;
+}
+
+esp_err_t gateway_client_set_vision(bool enabled)
+{
+    char id[33];
+    s_vision_requested = enabled;
+    if (!enabled) {
+        s_vision_enabled = false;
+        usb_diag_cancel_capture();
+    }
+    if (!s_supports_hosting || !gateway_client_activity_capture_id(id)) return ESP_ERR_INVALID_STATE;
+    char request[160];
+    snprintf(request, sizeof(request), "{\"event\":\"activity.vision.set\",\"enabled\":%s,\"consent\":%s,\"activity_id\":\"%s\"}",
+             enabled ? "true" : "false", enabled ? "true" : "false", id);
+    s_activity_pending = true;
+    esp_err_t result = gateway_client_send_event(request);
+    if (result != ESP_OK) s_activity_pending = false;
+    return result;
+}
+bool gateway_client_periodic_asr(void) { return s_supports_hosting; }
 
 bool gateway_client_activity_capture_id(char id[33])
 {
     if (s_gate == NULL) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
-    const bool active = s_connected && s_activity_state == ACTIVITY_ACTIVE &&
+    const bool active = s_connected && !s_capture_blocked && s_activity_state == ACTIVITY_ACTIVE &&
                         !s_activity_pending && s_activity_id[0] != '\0';
     if (active) memcpy(id, s_activity_id, sizeof(s_activity_id));
     xSemaphoreGive(s_gate);
@@ -588,27 +829,57 @@ bool gateway_client_activity_capture_id(char id[33])
 esp_err_t gateway_client_ambient_speech(const char *activity_id)
 {
     gateway_client_hint_dismiss();
-    char request[96];
-    snprintf(request, sizeof(request), "{\"event\":\"ambient.speech\",\"activity_id\":\"%.32s\"}", activity_id);
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    bool interrupted = s_host_turn;
+    if (interrupted) cancel_locked();
+    unsigned seq = ++s_speech_seq;
+    s_allow_opener = false;
+    xSemaphoreGive(s_gate);
+    if (interrupted) {
+        gateway_client_send_event("{\"event\":\"session.interrupt\"}");
+        notify(GATEWAY_IDLE);
+    }
+    char request[128];
+    snprintf(request, sizeof(request), "{\"event\":\"ambient.speech\",\"activity_id\":\"%.32s\",\"speech_seq\":%u}", activity_id, seq);
     return gateway_client_send_event(request);
 }
 
-esp_err_t gateway_client_send_ambient(const char *activity_id, const void *data, size_t length)
+esp_err_t gateway_client_send_ambient(const char *activity_id, const void *data, size_t length,
+                                      bool partial, bool cut)
 {
+    if (!s_supports_hosting) {
+        if (partial) return ESP_ERR_NOT_SUPPORTED;
+        cut = false;
+    }
     char current[33];
     if (data == NULL || length < 12800 || length > 16000 * 2 * 8 || length % 2 ||
         !gateway_client_activity_capture_id(current) || strcmp(current, activity_id) != 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    uint8_t *packet = heap_caps_malloc(length + 40, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t header = s_supports_hosting ? 45 : 40;
+    uint8_t *packet = heap_caps_malloc(length + header, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (packet == NULL) return ESP_ERR_NO_MEM;
-    memcpy(packet, "IBAMBI1\0", 8);
+    memcpy(packet, header == 45 ? "IBAMBI2" : "IBAMBI1", 8);
     memcpy(packet + 8, activity_id, 32);
-    memcpy(packet + 40, data, length);
-    const int sent = esp_websocket_client_send_bin(s_client, (const char *)packet,
-                                                   length + 40, pdMS_TO_TICKS(1000));
-    free(packet);
-    return sent == (int)(length + 40) ? ESP_OK : ESP_FAIL;
+    memcpy(packet + header, data, length);
+    xSemaphoreTake(s_gate, portMAX_DELAY);
+    if (header == 45) {
+        for (int i = 0; i < 4; ++i) packet[40+i] = (uint8_t)(s_speech_seq >> (24-8*i));
+        packet[44] = partial ? 1 : cut ? 2 : 0;
+    }
+    if (partial && s_next_upload.packet && !s_next_upload.partial) {
+        free(packet); // A final waiting for the network takes priority over a draft.
+    } else {
+        if (s_next_upload.packet && !s_next_upload.partial) {
+            s_upload_failures++;
+            s_report_gap = true;
+        }
+        free(s_next_upload.packet);
+        s_next_upload = (ambient_upload_t){packet, length + header, partial};
+        xTaskNotifyGive(s_uploader);
+    }
+    xSemaphoreGive(s_gate);
+    return ESP_OK;
 }
 
 esp_err_t gateway_client_hint_request(uint32_t silence_ms)
@@ -635,9 +906,9 @@ int gateway_client_activity_stats(char *buffer, size_t size)
     xSemaphoreTake(s_gate, portMAX_DELAY);
     const int length = snprintf(buffer, size,
         "{\"state\":\"%s\",\"pending\":%s,\"scene\":\"%s\",\"theme\":\"%s\","
-        "\"history_turns\":%u,\"camera_enabled\":false,\"hints_enabled\":%s,\"hint_ready\":%s}\n",
+        "\"history_turns\":%u,\"camera_enabled\":%s,\"hints_enabled\":%s,\"hint_ready\":%s}\n",
         states[s_activity_state], s_activity_pending ? "true" : "false", s_activity_scene,
-        THEMES[s_activity_theme], s_history_turns,
+        THEMES[s_activity_theme], s_history_turns, s_vision_enabled ? "true" : "false",
         (s_activity_state == ACTIVITY_ACTIVE || s_activity_state == ACTIVITY_PAUSED) && s_hints_enabled ? "true" : "false",
         hint_state_ready(&s_hint) ? "true" : "false");
     xSemaphoreGive(s_gate);
@@ -647,18 +918,34 @@ int gateway_client_activity_stats(char *buffer, size_t size)
 esp_err_t gateway_client_activity(const char *action, const char *scene, const char *theme,
                                   bool hints_enabled)
 {
-    if (!s_connected || action == NULL || s_activity_pending) return ESP_ERR_INVALID_STATE;
+    if (!s_connected || action == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_activity_pending && strcmp(action, "pause") && strcmp(action, "end")) return ESP_ERR_INVALID_STATE;
     char request[224];
     if (strcmp(action, "start") == 0) {
         if (scene == NULL || theme == NULL) return ESP_ERR_INVALID_ARG;
-        if (strcmp(scene, "social") != 0 && strcmp(scene, "date") != 0 && strcmp(scene, "meeting") != 0)
+        if (strcmp(scene, "social") && strcmp(scene, "pair") && strcmp(scene, "date") && strcmp(scene, "meeting"))
             return ESP_ERR_INVALID_ARG;
         bool valid = false;
         for (int i = 0; i < 4; ++i) valid |= strcmp(theme, THEMES[i]) == 0;
         if (!valid) return ESP_ERR_INVALID_ARG;
+        xSemaphoreTake(s_gate, portMAX_DELAY);
         snprintf(request, sizeof(request),
-            "{\"event\":\"activity.start\",\"consent\":true,\"scene\":\"%s\",\"theme\":\"%s\",\"hints_enabled\":%s}",
-            scene, theme, hints_enabled ? "true" : "false");
+            "{\"event\":\"activity.start\",\"consent\":true,\"scene\":\"%s\",\"theme\":\"%s\",\"hints_enabled\":%s,\"scene_confirmation\":\"%s\"}",
+            scene, theme, hints_enabled ? "true" : "false", s_scene_status == 2 ? s_scene_request : "");
+        s_scene_request[0] = 0;
+        s_scene_status = 0;
+        s_allow_opener = true;
+        s_speech_seq = 0;
+        usb_diag_cancel_capture();
+        xSemaphoreGive(s_gate);
+    } else if (strcmp(action, "next") == 0) {
+        if (!s_supports_hosting) return ESP_ERR_NOT_SUPPORTED;
+        char id[33];
+        if (!gateway_client_activity_capture_id(id)) return ESP_ERR_INVALID_STATE;
+        snprintf(request, sizeof(request), "{\"event\":\"activity.next\",\"activity_id\":\"%s\"}", id);
+        xSemaphoreTake(s_gate, portMAX_DELAY);
+        s_allow_opener = true;
+        xSemaphoreGive(s_gate);
     } else if (strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0 || strcmp(action, "end") == 0) {
         snprintf(request, sizeof(request), "{\"event\":\"activity.%s\"}", action);
     } else if (strcmp(action, "hints_on") == 0 || strcmp(action, "hints_off") == 0) {
@@ -668,6 +955,7 @@ esp_err_t gateway_client_activity(const char *action, const char *scene, const c
         return ESP_ERR_INVALID_ARG;
     }
     s_activity_pending = true;
+    s_join_or_resume = !strcmp(action, "start") || !strcmp(action, "resume");
     gateway_client_hint_dismiss();
     const esp_err_t result = gateway_client_send_event(request);
     if (result != ESP_OK) s_activity_pending = false;

@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import time
 
@@ -18,10 +19,15 @@ from websockets.exceptions import ConnectionClosed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gateway"))
 import server as gateway
+from activity import Activity, THEMES
 
 
 async def run(url):
     failure = False
+    transcript = "offline regression"
+    spoken = []
+    llm_inputs = []
+    silent_audio = bytes(24000 * 2 * 3 // 2)  # 1.5 seconds, long enough to interrupt.
 
     class FakeAsr:
         def __init__(self, *args):
@@ -31,17 +37,19 @@ async def run(url):
             assert pcm and len(pcm) % 2 == 0
             if failure:
                 return ""
-            return "offline regression"
+            return transcript
 
     class FakeLlm:
         def __init__(self, *args):
             pass
 
         async def reply(self, text, **kwargs):
+            llm_inputs.append((text, kwargs))
             yield "offline reply"
 
     async def silent_tts(text):
-        return bytes(24000 * 2 * 3 // 2)  # 1.5 seconds, long enough to interrupt.
+        spoken.append(text)
+        return silent_audio
 
     def no_network(*args, **kwargs):
         raise AssertionError("Unexpected provider HTTP request")
@@ -57,6 +65,9 @@ async def run(url):
 
     async def handler(ws):
         nonlocal accepted
+        if ws.remote_address[0] != device_ip or connections:
+            await ws.close(code=1008, reason="This bench accepts only the target device")
+            return
         connections.add(ws)
         accepted += 1
         try:
@@ -67,6 +78,7 @@ async def run(url):
             connections.discard(ws)
 
     async with httpx.AsyncClient(base_url=url, timeout=5, trust_env=False) as client:
+        device_ip = socket.gethostbyname(client.base_url.host)
         # Create the device HTTP client first; block only Provider HTTP afterwards.
         import providers
         providers.httpx.AsyncClient = no_network
@@ -88,6 +100,19 @@ async def run(url):
         async def state(name):
             return await wait_for("/health", lambda data: data["state"] == name)
 
+        async def activity_action(action):
+            response = await client.post("/api/activity", json={"action": action})
+            response.raise_for_status()
+
+        async def assert_capture_quiet():
+            before = await wait_for("/health", lambda d: not d["capture_active"] and not d["ambient_listening"])
+            assert not before["capture_requested"]
+            await asyncio.sleep(0.5)  # Five read periods.
+            after = await get("/health")
+            assert not (after["capture_requested"] or after["capture_active"] or after["ambient_listening"])
+            assert after["mic_reads"] == before["mic_reads"], "Microphone reads continued while stopped"
+            assert after["ambient_segments_sent"] == before["ambient_segments_sent"]
+
         async def button(key=0):
             nonlocal last_button
             await asyncio.sleep(max(0, last_button + 0.6 - time.monotonic()))
@@ -102,9 +127,11 @@ async def run(url):
 
         async def turn(interrupt=False):
             before = await get("/api/stats")
+            reads = (await get("/health"))["mic_reads"]
             await button()
             await state("listening")
             assert (await get("/health"))["capture_requested"]
+            await wait_for("/health", lambda d: d["mic_reads"] >= reads + 3)
             await button()
             await state("speaking")
             playing = await get("/api/stats")
@@ -129,6 +156,21 @@ async def run(url):
                 assert done["playback_wait_ms"] > 0
             assert not (await get("/health"))["capture_active"]
 
+        async def play_topic(key, theme, *, finish=True):
+            before = await get("/api/stats")
+            speech_count = len(spoken)
+            await button(key)
+            active = await wait_for("/api/activity", lambda d: d["state"] == "active" and d["theme"] == theme)
+            await state("speaking")
+            expected = Activity(scene=active["scene"], theme=theme).snapshot()["opener"]
+            assert spoken[speech_count:] == [expected], "Unexpected opener text or duplicate playback"
+            assert (await get("/api/stats"))["frames_rx"] > before["frames_rx"]
+            if finish:
+                finished = await wait_for("/api/stats", lambda d: not d["player_busy"])
+                assert finished["bytes_played"] >= before["bytes_played"] + len(silent_audio)
+                await wait_for("/health", lambda d: d["state"] == "hosting" and d["ambient_listening"])
+            return active
+
         async def reconnect(clean):
             before = accepted
             for ws in list(connections):
@@ -140,9 +182,18 @@ async def run(url):
             await wait_for("/api/stats", lambda data: data["connected"] and accepted > before)
             await state("idle")
 
+        health = await get("/health")
+        if health.get("firmware_mode") != "normal" or "mic_reads" not in health:
+            raise RuntimeError("Use the normal hosting firmware with microphone counters for this bench")
+        themes = list(THEMES)
+
+        def next_theme(theme):
+            return themes[(themes.index(theme) + 1) % len(themes)]
+
         async with serve(handler, "0.0.0.0", 8765):
             await wait_for("/api/stats", lambda data: data["connected"] and accepted > 0, 20)
             await state("idle")
+            await assert_capture_quiet()
             await turn()
             await turn()  # Second normal turn, through the actual firmware path.
             await turn(interrupt=True)
@@ -160,48 +211,65 @@ async def run(url):
             assert failed["last_error"] == "no_speech" and failed["reply_stage"] == "error"
             failure = False
             await turn()  # Diagnostic error is retained until the next turn starts.
-            # New product activity path: K1 chooses a theme, K2 joins/ends, K0 still talks.
+            first_theme = next_theme((await get("/health"))["selected_theme"])
             await button(1)
-            await button(2)
-            activity = await wait_for("/api/activity", lambda data: data["state"] == "active")
-            assert activity["theme"] == "film"
+            await wait_for("/health", lambda d: d["selected_theme"] == first_theme)
+            activity = await play_topic(2, first_theme)
             assert not activity["camera_enabled"] and not activity["hints_enabled"]
-            await wait_for("/health", lambda data: data["ambient_listening"])
+            transcript = "第一桌的测试词水杉"
             await turn()
             await wait_for("/health", lambda data: data["ambient_listening"])
             await wait_for("/api/activity", lambda data: data["history_turns"] == 1)
+            second_theme = next_theme(first_theme)
+            activity = await play_topic(1, second_theme)
+            assert activity["history_turns"] == 1
             await turn(interrupt=True)
             activity = await get("/api/activity")
             assert activity["state"] == "active" and activity["history_turns"] == 2
-            response = await client.post("/api/activity", json={"action": "pause"})
-            response.raise_for_status()
+            await play_topic(1, next_theme(second_theme), finish=False)
+            await activity_action("pause")
             await state("paused")
-            await wait_for("/health", lambda data: not data["ambient_listening"])
+            await wait_for("/api/stats", lambda d: not d["player_busy"] and d["xio_output"] == 0x84)
             await button()
-            assert not (await get("/health"))["capture_requested"]
-            response = await client.post("/api/activity", json={"action": "resume"})
-            response.raise_for_status()
+            await assert_capture_quiet()
+            await activity_action("resume")
+            await state("hosting")
+            await button()
+            recording = await state("listening")
+            await wait_for("/health", lambda d: d["mic_reads"] >= recording["mic_reads"] + 3)
+            await activity_action("pause")
+            await state("paused")
+            await assert_capture_quiet()
+            assert (await get("/api/activity"))["history_turns"] == 2
+            await activity_action("resume")
             await state("hosting")
             await turn()
             await wait_for("/api/activity", lambda data: data["history_turns"] == 3)
             await button(2)
             ended = await wait_for("/api/activity", lambda data: data["state"] == "ended")
             assert ended["history_turns"] == 0
-            await wait_for("/health", lambda data: not data["ambient_listening"])
             await button()
-            assert not (await get("/health"))["capture_requested"]
+            await assert_capture_quiet()
             assert (await client.post("/api/activity", json={"action": "start"})).status_code == 400
-            await button(2)
-            joined = await wait_for("/api/activity", lambda data: data["state"] == "active")
+            transcript = "第二桌开始"
+            joined = await play_topic(2, (await get("/health"))["selected_theme"])
             assert joined["history_turns"] == 0
             await turn()
+            question, background = llm_inputs[-1]
+            assert question == transcript and background["history"] == []
+            assert "水杉" not in background["context"]
+            await play_topic(1, next_theme(joined["theme"]), finish=False)
             await button(2)
             await wait_for("/api/activity", lambda data: data["state"] == "ended")
+            await state("idle")
+            await wait_for("/api/stats", lambda d: not d["player_busy"] and d["xio_output"] == 0x84)
+            await assert_capture_quiet()
             stats = await get("/api/stats")
-            print(json.dumps({"result": "PASS", "turns": 12, "completed": 9,
-                              "interrupted": 2, "reconnects": accepted - 1,
+            print(json.dumps({"result": "PASS", "turns": 13, "completed": 9,
+                              "interrupted": 2, "paused_mid_recording": 1, "reconnects": accepted - 1,
                               "expected_errors": 1,
-                              "activity_flow": "join/theme/history/interrupt/pause/resume/end/clear/rejoin",
+                              "firmware_elf": health["elf_sha256_prefix"],
+                              "activity_flow": "join/opener/next/history/interrupt/pause_during_playback/pause_during_recording/resume/end/clear/rejoin/end_during_playback",
                               "frames_rx": stats["frames_rx"],
                               "decode_failures": stats["decode_failures"],
                               "play_failures": stats["play_failures"]}))

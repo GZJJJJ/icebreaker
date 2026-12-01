@@ -26,6 +26,10 @@ gateway/.pytest_cache/
 .venv/
 gateway/.venv/
 
+# Optional vision research downloads and local test photos
+/vision_module/models/
+/vision_module/test_*.jpg
+
 # Large presentation/source archives and extracted assets
 *.pptx
 unpacked/

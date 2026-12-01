@@ -1,5 +1,7 @@
 # Icebreaker Gateway
 
+新版的固定节奏识别、主持接话、视觉授权和记忆回收见[桌面主持原型实施方案](../docs/HOSTING_PROTOTYPE.md)。下文的 `IBAMBI1` 是仍支持的旧固件协议；新版固件可发送 `IBAMBI2` 草稿和终稿。
+
 当前是软件联调阶段的 Gateway，默认使用 Mock provider；设备不直接接触云厂商 API 密钥。
 
 ## 启动
@@ -24,6 +26,19 @@ Gateway 使用独立 `.venv` 和 Python 3.12.12；启动不依赖 PATH 中 `pyth
 Gateway 必须在电脑上持续运行；关闭运行它的终端后，设备无法对话。脚本不安装系统服务、不设置开机自启。
 设备在服务恢复后自动重连；正常 CLOSE 和网络异常均会重连，收到 `gateway.ready` 后空闲状态恢复。
 
+### 通过电脑共享网络和代理
+
+Windows 移动热点共享电脑当前的联网适配器。使用 2.4 GHz 热点让 ESP32-S3 接入，固件中的 Gateway 地址填写热点虚拟网卡的 IPv4 地址和服务端口。电脑端 Gateway 只监听本机和热点接口，设备音视频走热点到 Gateway，UVC 检测留在本机。
+
+在仓库根目录按实际监听地址和代理端口启动。下面的命令使用这台电脑的 Windows 热点地址和 FlClash HTTP 代理。
+
+```powershell
+& .\gateway\start.ps1 -ListenAddress @('127.0.0.1', '192.168.137.1') -Port 8766 -Proxy 'http://127.0.0.1:7890'
+& .\gateway\.venv\Scripts\pythonw.exe .\gateway\camera_preview.py --port 8766
+```
+
+`-Proxy` 或环境变量 `ICEBREAKER_PROXY_URL` 同时作用于 SiliconFlow ASR/LLM 和 Edge TTS。配置显式代理后，这些请求失败会报告错误，且不会改为直连。仅验证摄像头时可加 `-Mock`，这个模式无需配置云端 API Key。
+
 启动后打开 `http://127.0.0.1:8765/` 可进入本地调试面板。面板通过独立的 `/debug` WebSocket
 旁听所选设备的新事件，内存显示 `asr.final`、`llm.delta`、`hint.suggestion`、处理耗时和错误；不回放历史，不转发音频，也不写入对话或图片文件。
 先勾选已取得在场人员许可，再点击“拍摄一次快照”，才会向设备发出一次 `camera.capture`；每次拍摄都需重新勾选。
@@ -31,6 +46,12 @@ Gateway 必须在电脑上持续运行；关闭运行它的终端后，设备无
 结束活动、设备/调试通道断开、关闭页面、切换设备或手动清空时，清理页面文字和图片；关闭发起拍摄的页面也会取消该次拍摄。
 面板的 HTTP 和 WebSocket 仅接受 loopback 连接并校验 Host/Origin；即使 Gateway 监听 `0.0.0.0`，局域网也不能访问面板。
 设备 WebSocket 本身仍是可信内网开发接口，未添加设备身份认证，不能暴露到公网。
+
+在仓库根目录运行下面的命令可打开独立的人脸检测窗口。先启动 Gateway，并让开发板连入同一个网络。窗口会等待设备连上。取得在场人员同意后，点击开始按钮即可逐张获取板上的 UVC 快照。收到一张并完成本地 YuNet 检测后，窗口间隔约一秒请求下一张。界面显示人脸框、可见脸数和最近一帧时间。点击停止、按 Esc 或关闭窗口都会取消当前预览。
+
+```powershell
+& .\gateway\.venv\Scripts\pythonw.exe .\gateway\camera_preview.py
+```
 
 需要先重启 Gateway 才能加载面板代码。对话文字可配合旧固件查看；手动拍照必须构建并烧录新版固件，旧固件会显示“快照需更新固件”，不会发送拍摄指令。
 调试订阅队列最多 128 条，页面仅保留最新一轮文字和最近 100 个事件；慢订阅发生丢帧时会清空不完整文字并提示。
