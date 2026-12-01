@@ -84,7 +84,7 @@ async def test_hint_request_id_is_echoed_for_suggestion_and_errors(monkeypatch):
         await event(ws, session, "hint.request", silence_ms=25000, request_id=invalid)
         assert ws.events[-1]["code"] == "invalid_request_id"
     await event(ws, session, "activity.hints.set", enabled=True)
-    async def fail(_):
+    async def fail(_, ws):
         raise RuntimeError("do not log this")
     monkeypatch.setattr(server, "generate_hint", fail)
     await event(ws, session, "hint.request", silence_ms=25000, request_id=44)
@@ -108,7 +108,7 @@ async def test_hint_validation_and_busy(monkeypatch):
 async def test_hint_dismiss_cancels_generation_and_returns_no_late_suggestion(monkeypatch):
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def blocked_hint(session):
+    async def blocked_hint(session, ws):
         entered.set()
         try:
             await asyncio.Event().wait()
@@ -175,8 +175,8 @@ async def test_model_receives_activity_context_and_history(monkeypatch):
     async def tts(text):
         return bytes(3200)
 
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
-    monkeypatch.setattr(server, "SiliconFlowLlmProvider", Llm)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
+    monkeypatch.setattr(server, "make_llm_provider", Llm)
     monkeypatch.setattr(server, "synthesize_with_fallback", tts)
     session, ws = server.Session(mock=False), Socket()
     await event(ws, session, "activity.start", consent=True, scene="meeting", theme="general")
@@ -215,8 +215,8 @@ async def test_pause_cancels_pending_cloud_work_without_committing(monkeypatch):
         def __init__(self, *args): pass
         async def reply(self, text, **kwargs): yield "output"
 
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
-    monkeypatch.setattr(server, "SiliconFlowLlmProvider", Llm)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
+    monkeypatch.setattr(server, "make_llm_provider", Llm)
     session, ws = server.Session(mock=False), Socket()
     await event(ws, session, "activity.start", consent=True)
     await event(ws, session, "session.start")

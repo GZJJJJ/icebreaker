@@ -6,6 +6,46 @@ const vm = require('node:vm');
 const path = require('node:path');
 const script = fs.readFileSync(path.join(__dirname, '../debug.html'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
 
+test('camera observations distinguish a tentative change and reset when vision ends', () => {
+  const p = page();
+  p.event({event:'scene.updated', visible_faces:3, stable_faces:2, change:'pending'});
+  assert.match(p.get('occupancy').textContent, /本帧可见 3 人.*已确认 2 人.*待下一帧确认/);
+  p.event({event:'scene.updated', visible_faces:3, stable_faces:3, change:'joined'});
+  assert.match(p.get('occupancy').textContent, /有人加入/);
+  p.event({event:'host.mode', mode:'quiet'});
+  assert.match(p.get('voiceMode').textContent, /安静/);
+  p.event({event:'activity.state', state:'ended', camera_enabled:false});
+  assert.match(p.get('occupancy').textContent, /关闭/);
+  assert.equal(p.get('voiceMode').textContent, '');
+});
+
+test('USB data, board Wi-Fi and local wake state are independent', () => {
+  const p = page();
+  const d = {id:'device-1', state:'idle', camera:true, mock:false, hands_free:true, wake_status:'ready', table_state:'none'};
+  const usb = {online:true, port:'COM5', ssid:'', ip:'', target:'copper', reason:201, nearby:'Copper', scans:7,
+               standby:true, camera:false, state:'none'};
+  const status = fields => p.message({event:'debug.status', devices:[{...d, ...fields}]});
+  status({usb});
+  assert.match(p.get('dataLink').textContent, /USB.*COM5.*已连接/);
+  assert.match(p.get('boardWifi').textContent, /等待连接 copper.*扫描候选 Copper.*7 次.*201/);
+  assert.match(p.get('standbyMode').textContent, /免按键待客.*板上检测持续人声.*镜头已关/);
+  p.message({event:'debug.event', connection_id:'device-1', timestamp:1,
+             payload:{event:'standby.voice', duration_ms:1250, voiced_ms:570, peak_rms:61, started:false}});
+  assert.match(p.get('wakeCheck').textContent, /1250 ms.*570 ms.*RMS 61.*继续待客/);
+  status({usb:{...usb, ssid:'copper', ip:'172.20.10.2'}, table_state:'active', automatic_table:true, start_reason:'speech'});
+  assert.equal(p.get('boardWifi').textContent, '已连接 copper · 板子 IP 172.20.10.2');
+  assert.match(p.get('standbyMode').textContent, /持续人声.*陪聊中/);
+  status({usb:{...usb, wifi_enabled:false, target:'', ssid:'', ip:''}});
+  assert.match(p.get('boardWifi').textContent, /Wi-Fi 已关闭.*USB.*电脑网关/);
+  status({usb:null, hands_free:false, wake_status:'disabled'});
+  assert.match(p.get('dataLink').textContent, /网络 WebSocket/);
+  assert.doesNotMatch(p.get('boardWifi').textContent, /copper/);
+  assert.match(p.get('standbyMode').textContent, /手动加入.*已关闭/);
+  p.message({event:'debug.status', devices:[]});
+  assert.equal(p.get('dataLink').textContent, '等待设备');
+  assert.equal(p.get('boardWifi').textContent, '—');
+});
+
 function page() {
   class Element {
     constructor() { this.children = []; this.disabled = false; this.checked = false; this.value = ''; this.classList = {toggle() {}, remove() {}, add() {}}; }

@@ -47,8 +47,8 @@ async def test_one_table_flow(monkeypatch):
     monkeypatch.setenv("ICEBREAKER_MOCK", "0")
     monkeypatch.setattr(server, "REPLY_GRACE_SECONDS", 0)
     monkeypatch.setattr(server, "load_api_key", lambda: "")
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
-    monkeypatch.setattr(server, "SiliconFlowLlmProvider", Llm)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
+    monkeypatch.setattr(server, "make_llm_provider", Llm)
     monkeypatch.setattr(server, "synthesize_with_fallback", tts)
     seen = []
     def detect(jpeg):
@@ -146,10 +146,83 @@ def test_bundled_yunet_decodes_only_camera_sized_jpeg():
 
 
 @pytest.mark.asyncio
+async def test_each_model_call_receives_current_counts_expressions_and_camera_state(monkeypatch):
+    import time
+    from test_ambient import Socket, event
+    ws, s = Socket(), server.Session(hosting=True, mock=False)
+    contexts = []
+
+    class Model:
+        async def reply(self, text, **kw):
+            contexts.append(kw["context"])
+            yield "看到了。"
+
+    async def audio(text):
+        return bytes(3200)
+
+    async def describe(jpeg, *, labels):
+        assert jpeg == b"jpeg"
+        assert labels == ("微笑", "微笑", "不确定")
+        return "桌上有一盏台灯。", 60
+
+    monkeypatch.setattr(server.providers, "describe_scene", describe)
+    monkeypatch.setattr(server, "make_llm_provider", Model)
+    monkeypatch.setattr(server, "synthesize_with_fallback", audio)
+    monkeypatch.setattr(server, "scene_expressions", lambda jpeg: ("微笑", "微笑", "不确定"))
+    await event(ws, s, "activity.start", consent=True)
+    aid = s.activity.activity_id
+    await event(ws, s, "activity.vision.set", activity_id=aid, enabled=True, consent=True)
+    cid = "e" * 32
+    await event(ws, s, "scene.request", capture_id=cid, activity_id=aid, consent=True)
+    await server.handle_message(ws, s, server.CAMERA_MAGIC + cid.encode() + b"jpeg")
+    await s.scene_task
+    await server.run_reply(ws, s, b"", transcript="你看见几个人？")
+    await server.generate_hint(s, ws)
+    assert all("可见人脸 3 张" in c and "微笑 2 张" in c and "不确定 1 张" in c for c in contexts)
+    assert len(contexts) == 2
+    assert all("桌上有一盏台灯" in c for c in contexts)
+    server.note_visual(s, (), time.monotonic())
+    await server.run_reply(ws, s, b"", transcript="现在呢？")
+    assert "可见人脸 0 张" in contexts[-1] and "微笑" not in contexts[-1]
+    s.visual_at -= server.FRAME_GAP_SECONDS + 1
+    assert "没有近期可用的画面" in server.model_context(s)
+    await event(ws, s, "activity.vision.set", activity_id=aid, enabled=False)
+    assert "观察已关闭" in server.model_context(s) and s.visual_labels is None
+    assert "台灯" not in server.model_context(s)
+    assert server.addressed_request("破冰小子，现在有几个人？") == "现在有几个人？"
+
+
+@pytest.mark.asyncio
+async def test_preview_observation_is_scoped_to_viewer_and_device(monkeypatch):
+    from debug_panel import DebugHub, Viewer
+    from test_ambient import Socket
+    hub = DebugHub()
+    monkeypatch.setattr(server, "DEBUG", hub)
+    ws, other, session = Socket(), Socket(), server.Session()
+    hub.register(ws, False)
+    hub.register(other, False)
+    viewer = Viewer(device_id=hub.devices[ws].connection_id)
+    hub.viewers.add(viewer)
+    await hub.command(viewer, {"event": "camera.follow", "consent": True, "share_observations": True})
+    jpeg = b"\xff\xd8test\xff\xd9"
+    hub.devices[ws].camera = True
+    await hub.command(viewer, {"event": "camera.capture", "consent": True})
+    cid = hub.devices[ws].capture_id
+    hub.incoming(ws, {"event": "camera.snapshot", "capture_id": cid, "size": len(jpeg)})
+    monkeypatch.setattr(server, "scene_expressions", lambda data: ("平静",))
+    await server.handle_message(ws, session, server.CAMERA_MAGIC + cid.encode() + jpeg)
+    await session.preview_analysis
+    assert "平静 1 张" in server.model_context(session, ws=ws)
+    assert "平静" not in server.model_context(session, ws=other)
+    await hub.command(viewer, {"event": "camera.follow", "consent": False})
+    assert "平静" not in server.model_context(session, ws=ws)
+
+
+@pytest.mark.asyncio
 async def test_periodic_vision_needs_separate_grant_and_expires_on_pause(monkeypatch):
     from test_ambient import Socket, event
     s, ws = server.Session(hosting=True), Socket()
-    monkeypatch.setattr(server, "visible_faces", lambda jpeg: 0)
+    monkeypatch.setattr(server, "scene_expressions", lambda jpeg: ())
     await event(ws, s, "activity.start", consent=True, hints_enabled=True)
     aid = s.activity.activity_id
     fields = dict(consent=True, activity_id=aid, capture_id="b"*32)

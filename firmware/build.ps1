@@ -54,20 +54,15 @@ $env:PATH = "$shimDir;$xtensaBin\..\lib\bfd-plugins;$env:PATH"
 
 Set-Location $PSScriptRoot
 
-if ((Test-Path "build") -and -not (Test-Path "build\CMakeCache.txt")) {
-    Remove-Item "build" -Recurse -Force
-}
-
-idf.py set-target esp32s3
-
-# Keep local test credentials out of source files. When Wifi2.txt exists in
-# the project root, apply its hotspot values after set-target regenerates
-# sdkconfig. The values are still embedded in the test firmware image.
+# On old lab checkouts the Wi-Fi text file supplied the normal configuration.
+# A machine-local network profile is picked up directly by the CMake project.
 $wifiFile = Join-Path $PSScriptRoot "..\Wifi3.txt"
 if (-not (Test-Path $wifiFile)) {
     $wifiFile = Join-Path $PSScriptRoot "..\Wifi2.txt"
 }
-if (Test-Path $wifiFile) {
+if ((Test-Path $wifiFile) -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'main\network.local.h'))) {
+    idf.py -D IDF_TARGET=esp32s3 reconfigure
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $wifiLines = Get-Content $wifiFile
     $ssid = ($wifiLines | Where-Object { $_ -match '^SSID:' }) -replace '^SSID:', ''
     $password = ($wifiLines | Where-Object { $_ -match '^password:' }) -replace '^password:', ''
@@ -76,9 +71,9 @@ if (Test-Path $wifiFile) {
     $sdkconfig = $sdkconfig -replace 'CONFIG_ICEBREAKER_WIFI_PASSWORD="[^"]*"', ('CONFIG_ICEBREAKER_WIFI_PASSWORD="' + $password + '"')
     $sdkconfig = $sdkconfig -replace 'CONFIG_ICEBREAKER_GATEWAY_URI="[^"]*"', 'CONFIG_ICEBREAKER_GATEWAY_URI="ws://192.168.137.1:8765"'
     Set-Content "sdkconfig" -Value $sdkconfig -NoNewline
-    idf.py reconfigure
 }
-idf.py build
+idf.py -D IDF_TARGET=esp32s3 -D ICEBREAKER_TEXT_UI_TEST=OFF build
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Flash) {
     idf.py -p $Port flash monitor

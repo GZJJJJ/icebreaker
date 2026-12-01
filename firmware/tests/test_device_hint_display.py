@@ -101,8 +101,13 @@ async def bench_server():
         return process_request(connection, request)
 
     print("TEXT-ONLY BENCH listening; cloud providers never called", flush=True)
-    async with serve(handler, "0.0.0.0", 8765, process_request=request_gate):
-        await asyncio.Future()
+    async with serve(handler, "0.0.0.0", 8765, process_request=request_gate) as listener:
+        transports = await gateway.start_discovery(listener)
+        try:
+            await asyncio.Future()
+        finally:
+            for transport in transports:
+                transport.close()
 
 
 async def check():

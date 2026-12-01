@@ -134,7 +134,7 @@ async def test_cancellation_time_is_reported_and_next_reply_is_independent(monke
             finally:
                 await asyncio.sleep(0.03)
 
-    monkeypatch.setattr(gateway_server, "SiliconFlowAsrProvider", SlowCleanupAsr)
+    monkeypatch.setattr(gateway_server, "make_asr_provider", SlowCleanupAsr)
     ws, session = RecordingSocket(), Session(mock=False)
     await handle_message(ws, session, '{"event":"session.start"}')
     await handle_message(ws, session, bytes(3200))
@@ -192,7 +192,7 @@ async def test_restart_cancels_old_asr_and_clears_audio(monkeypatch):
             finally:
                 cancelled.set()
 
-    monkeypatch.setattr(gateway_server, "SiliconFlowAsrProvider", BlockedAsr)
+    monkeypatch.setattr(gateway_server, "make_asr_provider", BlockedAsr)
     ws, session = RecordingSocket(), Session(mock=False)
     await handle_message(ws, session, '{"event":"session.start"}')
     await handle_message(ws, session, bytes(3200))
@@ -233,7 +233,7 @@ async def test_asr_failure_recovers_without_leaking_details(monkeypatch, caplog,
                 await asyncio.Event().wait()
             return outcome
 
-    monkeypatch.setattr(gateway_server, "SiliconFlowAsrProvider", FakeAsr)
+    monkeypatch.setattr(gateway_server, "make_asr_provider", FakeAsr)
     monkeypatch.setattr(gateway_server, "REPLY_TIMEOUT_SECONDS", 0.02, raising=False)
     ws, session = RecordingSocket(), Session(mock=False)
     await handle_message(ws, session, '{"event":"session.start"}')
@@ -267,7 +267,7 @@ async def test_downstream_failures_and_next_turn(monkeypatch, caplog, stage, out
         def __init__(self, *args):
             pass
 
-        async def reply(self, text):
+        async def reply(self, text, **kwargs):
             if stage == "llm" and outcome == "failure":
                 raise RuntimeError("secret-canary-do-not-log")
             if stage != "llm" or outcome != "empty":
@@ -279,8 +279,8 @@ async def test_downstream_failures_and_next_turn(monkeypatch, caplog, stage, out
         return {"empty": b"", "odd": b"x",
                 "oversized": bytes(gateway_server.MAX_TTS_BYTES + 2)}[outcome]
 
-    monkeypatch.setattr(gateway_server, "SiliconFlowAsrProvider", FakeAsr)
-    monkeypatch.setattr(gateway_server, "SiliconFlowLlmProvider", FakeLlm)
+    monkeypatch.setattr(gateway_server, "make_asr_provider", FakeAsr)
+    monkeypatch.setattr(gateway_server, "make_llm_provider", FakeLlm)
     monkeypatch.setattr(gateway_server, "synthesize_with_fallback", fake_tts)
     ws, session = RecordingSocket(), Session(mock=False)
     await handle_message(ws, session, '{"event":"session.start"}')
@@ -331,7 +331,7 @@ async def test_disconnect_cancels_pending_reply(monkeypatch):
                 cancelled.set()
 
     monkeypatch.setenv("ICEBREAKER_MOCK", "0")
-    monkeypatch.setattr(gateway_server, "SiliconFlowAsrProvider", FakeAsr)
+    monkeypatch.setattr(gateway_server, "make_asr_provider", FakeAsr)
     async with serve(connection_handler, "127.0.0.1", 0) as server:
         async with connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}") as ws:
             await next_event(ws)

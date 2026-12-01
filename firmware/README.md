@@ -1,11 +1,23 @@
 # Icebreaker standalone firmware
 
-正常模式的当前按键、双键相机授权和配套 Gateway 见[桌面主持原型实施方案](../docs/HOSTING_PROTOTYPE.md)。下文保留旧版本的联调和文字专用验收记录。
+当前正常固件支持免按键入场。自动开聊、镜头开关和配套 Gateway 的用法见[桌面主持原型实施方案](../docs/HOSTING_PROTOTYPE.md)。
+
+本机配置在 Git 忽略的 `main/network.local.h`。将 `ICEBREAKER_GATEWAY_URI` 设为 `"usb"`，将 `ICEBREAKER_WIFI_SSID` 和 `ICEBREAKER_WIFI_PASSWORD` 都设为 `""`，设备就通过 CH343 连接电脑网关，板载 Wi-Fi 保持关闭。网关通过电脑当前网络访问模型。普通 `idf.py build` 和 `build.ps1` 均优先使用该文件。
+
+URI 为 `"usb"` 时，连接电脑的 USB 串口承载网关消息，Wi-Fi 与网关传输独立。板子连续三次未发现目标 AP 时会异步扫描，每 30 秒最多一次，向本机网关报告扫描次数和最接近目标名称的热点，随后继续连接已配置的热点。
+
+将 URI 设为 `"auto"` 后，板子取得 IPv4 地址，在当前子网广播 UDP 38765，使用回复来源和回复中的 WebSocket 端口连接网关。网关换 IP 时会重新发现。电脑和板子均需加入热点；Windows 防火墙须允许网关接收该网络的 UDP 38765 和 WebSocket TCP 端口（默认 8765）。也可将 URI 设为 `"ws://<网关电脑的热点IPv4>:8765"`。
+
+正常固件和网关协商 `auto_presence_v1` 后自动待客。屏幕显示镜头状态。镜头每约 4 秒在电脑上统计人数，稳定看到有人就开场。镜外可以直接开始说话。板端在待客阶段仅报告语段时长、有声时长及强度，首句在板上最多暂存 4 秒音频，缓存有效期 6 秒。网关按匹配的语段编号确认新桌后，首句才随活动号提交转写，设备可以直接回应其内容。长句会带续段标志。确认空桌后自动结束本桌。手动暂停会停止采集，长按 K1+K2 可关闭镜头并保存设置。启动网关时传入 `-NoHandsFree`、未协商自动入场或使用文字验收固件时，保留原手动入口。
+
+本板使用一颗 ES8311 同时收音和播放。I²S 时钟为 GPIO21、字选为 GPIO13、ESP32 接收为 GPIO47、发送为 GPIO14。左右时隙使用 24 kHz、16 位 Philips I²S，接收选第 0 声道。芯片从 BCLK 取得时钟，使用模拟麦克风。输入增益调用驱动的 30 dB 档，并在启动时回读 ADC 增益寄存器 0x16 校验。此前传入的 7 dB 在驱动中量化为 6 dB。新设置沿用同板适配的取值，实际信噪比和削波需结合现场声学表现验证。[同板配置](https://github.com/78/xiaozhi-esp32/blob/main/main/boards/alientek/atk-dnesp32s3-box/config.h) · [板卡选择的编解码器](https://github.com/78/xiaozhi-esp32/blob/main/main/boards/alientek/atk-dnesp32s3-box/atk_dnesp32s3_box.cc) · [ES8311 输入增益设置](https://github.com/78/xiaozhi-esp32/blob/main/main/audio/codecs/es8311_audio_codec.cc)
+
+设备等人声停下再接受主动发言；准备回复时人声重起会撤销本轮。主动播报积累约 1.5 秒有效语音并遇到自然停顿时，会留一个约 0.6 秒的停顿，后段连续 200 毫秒检测到人声即静音，此处麦克风采样仅供板内判断。持续重叠说话的实际效果需在板上验证，K0 可随时打断。
 
 这是从零开始的 ESP-IDF 固件基线，不使用 OpenVela，也不依赖现有
 `icebreaker`/`xiaozhi` 固件协议。
 
-## 当前能力
+## 早期手动版本与文字验收记录
 
 - ESP32-S3 target
 - NVS 初始化
@@ -55,7 +67,7 @@ idf.py build
 
 也可以直接执行项目脚本：
 
-注意：`build.ps1` 会重新设置 target、读取 Wi-Fi 文件；保留当前配置时请直接执行 `idf.py build`，不要重复 `set-target`。
+`build.ps1` 使用现有配置构建正常的 ESP32-S3 固件。本机热点配置优先；旧实验机上仍可读取原有 Wi-Fi 文本配置。
 
 ```powershell
 .\build.ps1
@@ -113,7 +125,7 @@ gcc -std=c11 -Wall -Wextra -Werror -I main tests/test_board_audio_control.c -o "
 & "$env:TEMP/icebreaker-audio-control-test.exe"
 gcc -std=c11 -Wall -Wextra -Werror -I tests/stubs -I main tests/test_app_state.c -o "$env:TEMP/icebreaker-app-state-test.exe"
 & "$env:TEMP/icebreaker-app-state-test.exe"
-gcc -std=c11 -Wall -Wextra -Werror -I main tests/test_ambient_capture.c -o "$env:TEMP/icebreaker-ambient-test.exe"
+gcc -std=c11 -Wall -Wextra -Werror -I main tests/test_ambient_capture.c -lm -o "$env:TEMP/icebreaker-ambient-test.exe"
 & "$env:TEMP/icebreaker-ambient-test.exe"
 gcc -std=c11 -Wall -Wextra -Werror -I main tests/test_hint_state.c -o "$env:TEMP/icebreaker-hint-state-test.exe"
 & "$env:TEMP/icebreaker-hint-state-test.exe"

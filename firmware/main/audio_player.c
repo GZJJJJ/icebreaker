@@ -13,6 +13,7 @@
 typedef struct {
     uint8_t *pcm;
     size_t length;
+    bool listen_for_replies;
 } playback_t;
 
 static QueueHandle_t s_queue;
@@ -23,6 +24,16 @@ static atomic_bool s_cancelled;
 static atomic_uint s_bytes_written;
 static atomic_uint s_failures;
 static atomic_uint s_interrupt_us;
+static atomic_uint s_listen_window;
+static unsigned s_window_seq; // Owned by the single playback task.
+static const int16_t s_silence[4800];
+
+static bool quiet_pcm(const int16_t *samples, size_t count)
+{
+    uint64_t sum = 0;
+    for (size_t i = 0; i < count; ++i) sum += (int32_t)samples[i] * samples[i];
+    return sum <= count * 180u * 180u;
+}
 
 static void player_task(void *arg)
 {
@@ -42,18 +53,33 @@ static void player_task(void *arg)
 
         const int16_t *samples = (const int16_t *)playback.pcm;
         const size_t count = playback.length / sizeof(int16_t);
-        for (size_t offset = 0; offset < count && result == ESP_OK && !s_cancelled; offset += 2048) {
-            const size_t chunk = count - offset > 2048 ? 2048 : count - offset;
+        const size_t stride = playback.listen_for_replies ? 480 : 2048;
+        size_t quiet_samples = 0;
+        for (size_t offset = 0; offset < count && result == ESP_OK && !s_cancelled; offset += stride) {
+            const size_t chunk = count - offset > stride ? stride : count - offset;
+            if (playback.listen_for_replies) {
+                if (!quiet_pcm(samples + offset, chunk)) {
+                    quiet_samples = 0;
+                    s_listen_window = 0;
+                } else {
+                    // After 200 ms of naturally quiet PCM, the speaker echo has decayed.
+                    if (quiet_samples >= 4800 && !s_listen_window && !s_cancelled) {
+                        if (++s_window_seq == 0) ++s_window_seq;
+                        s_listen_window = s_window_seq;
+                    }
+                    quiet_samples += chunk;
+                }
+            }
             // Never re-enable the codec or amplifier here; stop must stay effective.
             result = board_play_pcm_mono(samples + offset, chunk);
             if (result == ESP_OK) {
                 s_bytes_written += chunk * sizeof(int16_t);
             }
         }
+        s_listen_window = 0;
         // Drain DMA, also after cancellation (while muted), before accepting new PCM.
-        static const int16_t silence[4800] = {0};
         if (started && result == ESP_OK) {
-            result = board_play_pcm_mono(silence, 4800);
+            result = board_play_pcm_mono(s_silence, 4800);
         }
 
         xSemaphoreTake(s_gate, portMAX_DELAY);
@@ -93,7 +119,7 @@ esp_err_t audio_player_init(void (*callback)(audio_player_event_t event))
     return ESP_OK;
 }
 
-esp_err_t audio_player_submit(uint8_t *pcm, size_t length)
+static esp_err_t queue_playback(uint8_t *pcm, size_t length, bool listen_for_replies)
 {
     if (pcm == NULL || length == 0 || length % sizeof(int16_t) != 0) {
         return ESP_ERR_INVALID_ARG;
@@ -101,7 +127,7 @@ esp_err_t audio_player_submit(uint8_t *pcm, size_t length)
     xSemaphoreTake(s_gate, portMAX_DELAY);
     esp_err_t result = ESP_ERR_INVALID_STATE;
     if (!s_busy) {
-        const playback_t playback = {.pcm = pcm, .length = length};
+        const playback_t playback = {.pcm = pcm, .length = length, .listen_for_replies = listen_for_replies};
         s_cancelled = false;
         s_busy = true;
         if (xQueueSend(s_queue, &playback, 0) == pdTRUE) {
@@ -114,11 +140,16 @@ esp_err_t audio_player_submit(uint8_t *pcm, size_t length)
     return result;
 }
 
+esp_err_t audio_player_submit(uint8_t *pcm, size_t length) { return queue_playback(pcm, length, false); }
+esp_err_t audio_player_submit_host(uint8_t *pcm, size_t length) { return queue_playback(pcm, length, true); }
+unsigned audio_player_listen_window(void) { return s_listen_window; }
+
 void audio_player_stop(void)
 {
     const int64_t started = esp_timer_get_time();
     xSemaphoreTake(s_gate, portMAX_DELAY);
     s_cancelled = true;
+    s_listen_window = 0;
     board_stop_audio();
     xSemaphoreGive(s_gate);
     s_interrupt_us = (unsigned)(esp_timer_get_time() - started);

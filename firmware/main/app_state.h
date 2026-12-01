@@ -13,7 +13,15 @@ typedef enum {
     APP_STATE_ERROR,
     APP_STATE_PAUSED,
     APP_STATE_HOSTING,
+    APP_STATE_MIC_ERROR,
+    APP_STATE_UPLOAD_ERROR,
+    APP_STATE_DISCONNECTED,
 } app_state_t;
+
+static inline bool app_turn_failed(app_state_t state)
+{
+    return state == APP_STATE_ERROR || state == APP_STATE_MIC_ERROR || state == APP_STATE_UPLOAD_ERROR;
+}
 
 static inline app_state_t app_resting_state(activity_state_t activity)
 {
