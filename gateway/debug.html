@@ -31,6 +31,9 @@
     .meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
     .metric { background: #111821; border-radius: 8px; padding: 10px; }
     .metric b { display: block; font-size: 18px; margin-top: 4px; }
+    .connections { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 0 0 12px; }
+    .connections dt { color: #9aa7b8; }
+    .connections dd { margin: 0; overflow-wrap: anywhere; }
     .snapshot { min-height: 180px; display: grid; place-items: center; background: #111821; border-radius: 8px; overflow: hidden; }
     .snapshot img { display: block; max-width: 100%; max-height: 380px; }
     .events { max-height: 210px; overflow: auto; font: 12px ui-monospace, monospace; color: #aebbd0; }
@@ -43,7 +46,7 @@
   <header>
     <div>
       <h1>Icebreaker 调试面板</h1>
-      <p class="muted">仅本机可访问 · 不自动落盘 · 加入活动后自动分段转写同桌聊天，语音发送至云端 ASR；图片不送云端。</p>
+      <p class="muted">加入后分段识别语音。开启会话视觉后，开场、有人加入、定时复看及需要看现场的问题会发图给阿里模型。</p>
     </div>
     <div class="status"><span id="gatewayDot" class="dot"></span><span id="gatewayStatus">正在连接 Gateway…</span></div>
   </header>
@@ -59,6 +62,12 @@
   <main class="grid">
     <section>
       <h2>设备连接 / Gateway 状态</h2>
+      <dl class="connections">
+        <dt>板子到电脑</dt><dd id="dataLink">等待设备</dd>
+        <dt>板子 Wi-Fi</dt><dd id="boardWifi">—</dd>
+        <dt>陪聊模式</dt><dd id="standbyMode">—</dd>
+        <dt>最近待客语音</dt><dd id="wakeCheck">—</dd>
+      </dl>
       <div id="deviceState" class="value empty">等待设备事件…</div>
       <p class="muted">idle 仅表示云端发送结束，不代表扬声器已播完。</p>
       <div class="meta">
@@ -90,10 +99,12 @@
     <section>
       <h2>同桌聊天转写（不逐句回复）</h2>
       <div id="ambient" class="value empty">加入活动后自动监听，等待语音片段…</div>
-      <p id="ambientMeta" class="muted">未加入时不旁听；暂停或结束停止。</p>
+      <p id="ambientMeta" class="muted">待客时由板子判断语音活动。会话开始后才发送首句音频进行转写。</p>
     </section>
     <section>
       <h2>摄像头快照</h2>
+      <p id="occupancy" class="muted">等待获准的人数观察</p>
+      <p id="voiceMode" class="muted"></p>
       <div id="snapshot" class="snapshot"><span class="muted">尚未授权拍照</span></div>
     </section>
     <section class="wide">
@@ -122,6 +133,49 @@
       while ($('events').children.length > 100) $('events').lastChild.remove();
     };
     const setDevice = (state) => { setText('deviceState', state); };
+    const showVoice = check => {
+      if (!check) { setText('wakeCheck', '尚未收到持续人声统计'); return; }
+      const time = new Date(check.checked_at * 1000).toLocaleTimeString();
+      setText('wakeCheck', time + ' · ' + check.duration_ms + ' ms 中有声 ' + check.voiced_ms +
+              ' ms · 峰值 RMS ' + check.peak_rms + (check.started ? ' · 已开聊' : ' · 继续待客'));
+    };
+    const renderConnections = () => {
+      const device = devices.find(d => d.id === selected);
+      if (!device) {
+        setText('dataLink', '等待设备'); setText('boardWifi', ''); setText('standbyMode', ''); setText('wakeCheck', ''); return;
+      }
+      showVoice(device.last_voice);
+      const usb = device.usb;
+      setText('dataLink', usb ? ['USB', usb.port, usb.online ? '已连接' : '已断开'].filter(Boolean).join(' · ')
+                              : '网络 WebSocket 已连接');
+      let wifi = '网络连接未上报板子热点名称';
+      if (usb) {
+        if (!usb.online) wifi = 'USB 已断开，板子 Wi-Fi 状态未知';
+        else if (usb.wifi_enabled === false) wifi = '板子 Wi-Fi 已关闭 · 通过 USB 使用电脑网关';
+        else if (usb.ssid && usb.ip && usb.ip !== '0.0.0.0') wifi = '已连接 ' + usb.ssid + ' · 板子 IP ' + usb.ip;
+        else if (!usb.target) wifi = '等待板子上报 Wi-Fi 状态';
+        else {
+          const details = ['等待连接 ' + usb.target];
+          if (usb.nearby) details.push('扫描候选 ' + usb.nearby);
+          if (Number.isInteger(usb.scans) && usb.scans > 0) details.push('已扫描 ' + usb.scans + ' 次');
+          if (usb.reason) details.push('断开原因码 ' + usb.reason);
+          wifi = details.join(' · ');
+        }
+      }
+      setText('boardWifi', wifi);
+      const state = device.table_state === 'none' ? usb?.state || 'none' : device.table_state;
+      let mode;
+      if (state === 'paused') mode = '已暂停 · 停止语音采集';
+      else if (state === 'active') mode = device.automatic_table ?
+          (device.start_reason === 'presence' ? '看到有人到场' : '检测到持续人声') + ' · 陪聊中' : '手动加入 · 陪聊中';
+      else if (device.hands_free) {
+        mode = '免按键待客';
+        if (usb?.standby === true || !usb) mode += ' · 板上检测持续人声';
+        if (usb?.standby === true && typeof usb.camera === 'boolean') mode += usb.camera ? ' · 待客观察已开' : ' · 镜头已关';
+      } else if (device.wake_status === 'disabled') mode = '手动加入 · 免按键已关闭';
+      else mode = '手动加入';
+      setText('standbyMode', mode);
+    };
     const updateControls = () => {
       const device = devices.find(d => d.id === selected);
       $('capture').disabled = socket?.readyState !== WebSocket.OPEN || !device?.camera || !$('consent').checked || capturing;
@@ -130,7 +184,8 @@
     const reset = () => {
       llmText = ''; capturing = false; $('consent').checked = false;
       ['asr', 'llm', 'hint'].forEach(id => setText(id, ''));
-      setText('ambient', ''); setText('ambientMeta', '未加入时不旁听；暂停或结束停止。');
+      setText('ambient', ''); setText('ambientMeta', '待客时由板子判断语音活动。会话开始后才发送首句音频进行转写。');
+      setText('occupancy', '等待获准的人数观察'); $('voiceMode').textContent = '';
       Object.values(metricIds).forEach(id => setText(id, '—'));
       setText('error', '暂无错误'); $('error').classList.remove('error');
       $('events').replaceChildren(); $('snapshot').replaceChildren();
@@ -141,6 +196,7 @@
     };
     const handle = message => {
       if (message.event === 'debug.status') {
+        const previous = devices.find(d => d.id === selected);
         devices = message.devices;
         const connected = devices.length > 0;
         $('gatewayDot').className = 'dot ok';
@@ -152,8 +208,11 @@
         if (!selected && devices.length === 1) { selected = devices[0].id; send({event:'debug.select', device_id:selected}); }
         $('device').value = selected;
         const device = devices.find(d => d.id === selected);
-        if (device) setDevice(device.state + (device.camera ? ' · 支持手动快照' : ' · 快照需更新固件') +
+        if (device && (!previous || previous.state !== device.state || previous.id !== device.id ||
+                       previous.camera !== device.camera || previous.ambient !== device.ambient))
+          setDevice(device.state + (device.camera ? ' · 支持手动快照' : ' · 快照需更新固件') +
                              (device.ambient ? ' · 支持活动旁听' : ' · 旁听需更新固件'));
+        renderConnections();
         updateControls();
         return;
       }
@@ -183,8 +242,23 @@
       else if (event === 'ambient.gap') { setText('ambientMeta', 'ASR 处理不及：已跳过旧片段，保留最新待识别片段。'); }
       else if (event === 'activity.state') {
         const device = devices.find(d => d.id === selected);
+        if (!p.camera_enabled) setText('occupancy', '场景观察已关闭');
+        if (p.state === 'ended') $('voiceMode').textContent = '';
         setDevice(p.state + (p.listening_enabled && device?.ambient ? ' · 活动旁听已启用' :
                             p.listening_enabled ? ' · 旁听需更新固件' : ' · 活动旁听已停止'));
+      }
+      else if (event === 'scene.updated' && Number.isInteger(p.visible_faces)) {
+        const change = {joined:'有人加入', left:'有人离开', baseline:'已确认', pending:'待下一帧确认', steady:'人数稳定'};
+        const stable = Number.isInteger(p.stable_faces) ? ' · 已确认 ' + p.stable_faces + ' 人' : '';
+        setText('occupancy', '本帧可见 ' + p.visible_faces + ' 人' + stable + ' · ' + change[p.change]);
+      }
+      else if (event === 'host.mode') setText('voiceMode', p.mode === 'quiet' ? '已按要求安静' : '已恢复陪聊');
+      else if (event === 'standby.voice') {
+        const device = devices.find(d => d.id === selected);
+        if (device) {
+          device.last_voice = {...p, checked_at:message.timestamp};
+          showVoice(device.last_voice);
+        }
       }
       else if (event === 'llm.delta') { llmText = (llmText + (p.text || '')).slice(0, 32000); setText('llm', llmText); }
       else if (event === 'host.topic') { llmText = p.text || ''; setText('llm', llmText); }
@@ -192,7 +266,7 @@
       else if (event === 'reply.metrics') {
         const t = p.timings_ms || {};
         for (const [key, id] of Object.entries(metricIds)) $(id).textContent = t[key] == null ? '—' : t[key] + ' ms';
-      } else if (event === 'error' || event === 'hint.error' || event === 'activity.error' || event === 'camera.capture.error' || event === 'ambient.error') {
+      } else if (event === 'error' || event === 'hint.error' || event === 'activity.error' || event === 'camera.capture.error' || event === 'scene.error' || event === 'ambient.error') {
         setText('error', event + (p.code ? ': ' + p.code : '')); $('error').classList.add('error'); log(event + (p.code ? ': ' + p.code : ''), true);
         if (event === 'camera.capture.error') { capturing = false; updateControls(); }
       } else if (event === 'camera.capture.started' || event === 'camera.capture.requested') {
@@ -215,10 +289,10 @@
       socket = new WebSocket(scheme + '://' + location.host + '/debug');
       socket.onopen = () => { $('gatewayDot').className = 'dot ok'; $('gatewayStatus').textContent = '调试通道已连接'; };
       socket.onmessage = e => { try { handle(JSON.parse(e.data)); } catch (_) { log('invalid debug message', true); } };
-      socket.onclose = () => { reset(); devices = []; selected = ''; $('device').replaceChildren(new Option('等待设备连接', '')); setDevice('调试通道已断开'); $('gatewayDot').className = 'dot bad'; $('gatewayStatus').textContent = '调试通道已断开'; if (!closed) reconnectTimer = setTimeout(connect, 1500); };
+      socket.onclose = () => { reset(); devices = []; selected = ''; renderConnections(); $('device').replaceChildren(new Option('等待设备连接', '')); setDevice('调试通道已断开'); $('gatewayDot').className = 'dot bad'; $('gatewayStatus').textContent = '调试通道已断开'; if (!closed) reconnectTimer = setTimeout(connect, 1500); };
       socket.onerror = () => log('debug websocket error', true);
     };
-    $('device').onchange = () => { selected = $('device').value; reset(); send({event:'debug.select', device_id:selected}); };
+    $('device').onchange = () => { selected = $('device').value; reset(); renderConnections(); send({event:'debug.select', device_id:selected}); };
     $('consent').onchange = updateControls;
     $('capture').onclick = () => { if ($('capture').disabled) return; capturing = true; $('consent').checked = false; updateControls(); send({event:'camera.capture', consent:true}); };
     $('cancel').onclick = () => send({event:'camera.cancel'});

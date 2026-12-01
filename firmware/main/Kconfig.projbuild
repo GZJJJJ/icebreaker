@@ -48,7 +48,8 @@ config ICEBREAKER_GATEWAY_URI
     string "Gateway WebSocket URI"
     default ""
     help
-        For LAN testing use ws://<computer-ip>:8765. The computer and ESP32
+        Use auto for discovery on a phone hotspot, or ws://<computer-ip>:8765
+        for a fixed LAN address. The computer and ESP32
         must be on the same network; do not expose the development Gateway publicly.
 
 endmenu

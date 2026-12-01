@@ -2,3 +2,4 @@ build/
 .idf-shims/
 sdkconfig
 sdkconfig.old
+main/network.local.h

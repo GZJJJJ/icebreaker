@@ -203,6 +203,31 @@ def test_slow_viewer_queue_is_bounded_and_reset_removes_content():
     assert "canary" not in "".join(queued)
 
 
+def test_usb_status_initial_snapshot_updates_only_on_change_and_tracks_wake_mode():
+    class Usb:
+        serial_status = {"online": True, "port": "COM5", "ssid": "", "target": "copper"}
+    hub, ws = DebugHub(), Usb()
+    viewer = Viewer()
+    hub.viewers.add(viewer)
+    hub.register(ws, False)
+    def status():
+        return json.loads(viewer.queue.get_nowait())["devices"][0]
+    assert status()["usb"] == ws.serial_status
+    hub.publish(ws, {"event": "gateway.ready", "hands_free_status": "ready"})
+    hub.incoming(ws, {"event": "device.ready", "auto_presence_v1": True, "companion_v1": True, "hosting_v2": True})
+    assert status()["hands_free"]
+    updated = {**ws.serial_status, "ssid": "copper", "ip": "172.20.10.3"}
+    hub.usb_status(ws, updated)
+    hub.usb_status(ws, dict(updated))
+    assert status()["usb"] == updated and viewer.queue.empty()
+    hub.publish(ws, {"event":"activity.state", "state":"active", "hands_free":True})
+    assert status()["automatic_table"]
+    hub.publish(ws, {"event":"standby.voice", "duration_ms":1600, "voiced_ms":900, "peak_rms":84, "started":True})
+    hub.status(viewer)
+    last = status()["last_voice"]
+    assert last["started"] and last["peak_rms"] == 84 and "text" not in last
+
+
 @pytest.mark.asyncio
 async def test_multiple_devices_selection_busy_invalid_and_unrequested_images():
     class Socket:

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 import secrets
 from collections import deque
+from table_games import TableGames
 
 
 SCENES = {
@@ -37,6 +38,7 @@ class Activity:
     scene: str = "social"
     theme: str = "travel"
     history: list[dict[str, str]] = field(default_factory=list)
+    last_proactive_line: str = ""
     hints_enabled: bool = False
     activity_id: str = ""
     ambient: list[str] = field(default_factory=list)
@@ -44,6 +46,7 @@ class Activity:
     vision_enabled: bool = False
     observed_at: float = 0.0
     earlier: deque[str] = field(default_factory=lambda: deque(maxlen=360))
+    games: TableGames = field(default_factory=TableGames)
 
     @classmethod
     def from_request(cls, request: dict):
@@ -73,6 +76,9 @@ class Activity:
 
     def context(self, query=""):
         context = f"当前活动场景：{SCENES[self.scene]} 当前主题：{THEMES[self.theme][0]}。尊重用户换题和跳过。"
+        if self.last_proactive_line:
+            context += "\n本桌最近一次由你主动说的话（之后可能已有问答）：" + json.dumps(
+                self.last_proactive_line, ensure_ascii=False)
         if query and self.earlier:
             pairs = set(zip(query, query[1:]))
             ranked = sorted(((len(pairs.intersection(zip(line, line[1:]))), i, line)
@@ -106,13 +112,18 @@ class Activity:
         ])
         del self.history[:-MAX_HISTORY_TURNS * 2]
 
-    def end(self):
+    def clear_table_memory(self):
         self.earlier.clear()
+        self.history.clear()
+        self.last_proactive_line = ""
+        self.ambient.clear()
+        self.games = TableGames()
+
+    def end(self):
+        self.clear_table_memory()
         self.visible_faces = None
         self.vision_enabled = False
         self.observed_at = 0.0
-        self.history.clear()
-        self.ambient.clear()
         self.activity_id = ""
         self.state = "ended"
         self.scene = "social"

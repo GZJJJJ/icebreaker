@@ -28,11 +28,25 @@
 #include "usb_diag.h"
 #include "app_state.h"
 #include "ambient_capture.h"
+#include "wake_vad.h"
+#include "foreground_speech.h"
+#include "network_config.h"
+#include "wifi_scan_status.h"
+#include "serial_gateway.h"
 
 static const char *TAG = "icebreaker";
 
 static atomic_int s_state = APP_STATE_BOOT;
+static atomic_int s_last_fault = APP_STATE_BOOT;
 static EventGroupHandle_t s_wifi_events;
+static portMUX_TYPE s_scan_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_nearby_ssid[33];
+static unsigned s_scans, s_nearby_channel;
+static int s_nearby_rssi;
+// The Wi-Fi event loop owns all scan scheduling.
+static unsigned s_missing_ap;
+static bool s_scan_pending;
+static int64_t s_scan_started;
 static QueueHandle_t s_button_events;
 static httpd_handle_t s_http_server;
 static atomic_bool s_audio_stopped;
@@ -47,24 +61,74 @@ static atomic_uint s_silence_ms;
 static int64_t s_last_hint_at;
 static atomic_bool s_ambient_listening;
 static atomic_uint s_ambient_upload_failures;
+static atomic_uint s_wake_reads, s_wake_voice_chunks, s_wake_sent;
+static atomic_uint s_playback_generation;
+static portMUX_TYPE s_wake_level_lock = portMUX_INITIALIZER_UNLOCKED;
+static struct { unsigned second, peak; } s_wake_levels[6];
 static atomic_bool s_display_dirty = true;
 static const char *state_name(app_state_t state);
+const char *board_app_status(void) { return state_name(s_state); }
+const char *board_last_fault(void) { return s_last_fault == APP_STATE_BOOT ? "" : state_name(s_last_fault); }
+
+static void note_wake_level(unsigned level)
+{
+    unsigned now = (unsigned)(esp_timer_get_time() / 1000000);
+    unsigned slot = now % 6;
+    portENTER_CRITICAL(&s_wake_level_lock);
+    if (s_wake_levels[slot].second != now || level > s_wake_levels[slot].peak)
+        s_wake_levels[slot].peak = level;
+    s_wake_levels[slot].second = now;
+    portEXIT_CRITICAL(&s_wake_level_lock);
+}
+
+void board_wake_stats(unsigned *reads, unsigned *voice_chunks, unsigned *sent, unsigned *peak_rms)
+{
+    *reads = s_wake_reads;
+    *voice_chunks = s_wake_voice_chunks;
+    *sent = s_wake_sent;
+    *peak_rms = 0;
+    unsigned now = (unsigned)(esp_timer_get_time() / 1000000);
+    portENTER_CRITICAL(&s_wake_level_lock);
+    for (unsigned i = 0; i < 6; ++i)
+        if (now - s_wake_levels[i].second < 6 && s_wake_levels[i].peak > *peak_rms)
+            *peak_rms = s_wake_levels[i].peak;
+    portEXIT_CRITICAL(&s_wake_level_lock);
+}
 
 static void refresh_display(void) { s_display_dirty = true; }
 
 static void display_task(void *arg)
 {
     (void)arg;
+    unsigned failed_ticks = 0;
     while (true) {
+        int observed = atomic_load(&s_state);
+        if (app_turn_failed(observed) && gateway_client_online() && !s_capture_active && !audio_player_busy()) {
+            if (++failed_ticks >= 40 && atomic_compare_exchange_strong(&s_state, &observed,
+                    app_resting_state(gateway_client_activity_state()))) {
+                failed_ticks = 0;
+                refresh_display();
+            }
+        } else {
+            failed_ticks = 0;
+        }
         if (atomic_exchange(&s_display_dirty, false)) {
             uint16_t hint[81];
             const bool suggestion = gateway_client_copy_card(hint);
-            const bool active = gateway_client_activity_state() == ACTIVITY_ACTIVE;
-            board_display_hint(state_name(s_state), THEMES[s_selected_theme],
+            const activity_state_t activity = gateway_client_activity_state();
+            const bool active = activity == ACTIVITY_ACTIVE;
+            bool standby = gateway_client_standby() && !s_capture_active &&
+                           (s_state == APP_STATE_IDLE || s_state == APP_STATE_INTERRUPTED);
+            const char *status = standby ? "standby" :
+                                 activity == ACTIVITY_ENDED ? "ended" : state_name(s_state);
+            char vision_note[96];
+            gateway_client_vision_note(vision_note, sizeof(vision_note));
+            board_display_hint(status, THEMES[s_selected_theme],
                                gateway_client_hints_enabled() || s_hint_consent, active,
                                active && s_state == APP_STATE_HOSTING ? hint : NULL,
                                suggestion, gateway_client_scene_note(), gateway_client_scene_feedback(),
-                               gateway_client_vision_enabled(), s_ambient_listening);
+                               standby ? gateway_client_standby_camera() : gateway_client_vision_enabled(),
+                               s_ambient_listening, vision_note);
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -77,7 +141,7 @@ static void camera_capture_callback(const char *capture_id, const uint8_t *data,
         char response[160];
         snprintf(response, sizeof(response),
                  "{\"event\":\"camera.capture.error\",\"code\":\"%s\",\"capture_id\":\"%.32s\"}",
-                 data == NULL ? "capture_failed" : "upload_failed", capture_id);
+                 data == NULL ? usb_diag_capture_error() : "upload_failed", capture_id);
         gateway_client_send_event(response);
     }
 }
@@ -106,6 +170,9 @@ static const char *state_name(app_state_t state)
     case APP_STATE_SPEAKING: return "speaking";
     case APP_STATE_INTERRUPTED: return "interrupted";
     case APP_STATE_ERROR: return "error";
+    case APP_STATE_MIC_ERROR: return "mic_error";
+    case APP_STATE_UPLOAD_ERROR: return "upload_error";
+    case APP_STATE_DISCONNECTED: return "disconnected";
     case APP_STATE_PAUSED: return "paused";
     case APP_STATE_HOSTING: return "hosting";
     default: return "unknown";
@@ -114,6 +181,10 @@ static const char *state_name(app_state_t state)
 
 static void set_state(app_state_t state)
 {
+    if (app_turn_failed(state)) {
+        s_last_fault = state;
+        if (!gateway_client_online()) state = APP_STATE_DISCONNECTED;
+    }
     const app_state_t previous = atomic_exchange(&s_state, state);
     if (previous == state) {
         return;
@@ -126,12 +197,15 @@ static void set_state(app_state_t state)
 static void player_event(audio_player_event_t event)
 {
     if (event == AUDIO_PLAYER_STARTED) {
+        ++s_playback_generation;
         gateway_client_playback_started();
         s_audio_stopped = false;
         set_state(APP_STATE_SPEAKING);
-    } else if (s_state == APP_STATE_SPEAKING) {
-        set_state(event == AUDIO_PLAYER_FINISHED ? app_resting_state(gateway_client_activity_state()) :
-                  event == AUDIO_PLAYER_INTERRUPTED ? APP_STATE_INTERRUPTED : APP_STATE_ERROR);
+    } else {
+        gateway_client_playback_finished();
+        if (s_state == APP_STATE_SPEAKING)
+            set_state(event == AUDIO_PLAYER_FINISHED ? app_resting_state(gateway_client_activity_state()) :
+                      event == AUDIO_PLAYER_INTERRUPTED ? APP_STATE_INTERRUPTED : APP_STATE_ERROR);
     }
 }
 
@@ -155,6 +229,7 @@ static void gateway_event(gateway_event_t event)
         if (!s_capture_active && !audio_player_busy()) {
             set_state(APP_STATE_IDLE);
         }
+        refresh_display();
     } else if (event == GATEWAY_THINKING) {
         if (!s_capture_requested) {
             set_state(APP_STATE_THINKING);
@@ -166,7 +241,8 @@ static void gateway_event(gateway_event_t event)
     } else {
         s_capture_cancelled = true;
         s_capture_requested = false;
-        set_state(event == GATEWAY_INTERRUPTED ? APP_STATE_INTERRUPTED : APP_STATE_ERROR);
+        set_state(event == GATEWAY_INTERRUPTED ? APP_STATE_INTERRUPTED :
+                  event == GATEWAY_DISCONNECTED ? APP_STATE_DISCONNECTED : APP_STATE_ERROR);
     }
 }
 
@@ -225,23 +301,124 @@ static void capture_task(void *arg)
     char ambient_id[33] = "";
     bool was_ambient = false;
     unsigned warmup_chunks = 0;
+    unsigned interruption_chunks = 0;
+    bool monitoring = false;
+    unsigned wake_warmup = 0;
+    unsigned preroll = 0, phrase_peak = 0;
+    wake_vad_t wake_detector = {0};
+    foreground_turn_t turn = {0};
+    foreground_levels_t levels = {0};
+    unsigned reference = 0;
+    bool segment_confirmed = false;
+    int64_t last_standby_read = 0;
+    unsigned standby_playback_generation = 0;
     while (true) {
         if (!s_capture_active) {
             char current_id[33];
+            bool reuse_read = false;
+            if (gateway_client_standby_camera() || (gateway_client_vision_enabled() &&
+                (s_state == APP_STATE_HOSTING || s_state == APP_STATE_INTERRUPTED || gateway_client_host_turn())))
+                gateway_client_poll_scene();
+            if (ambient && gateway_client_standby_listening()) {
+                s_ambient_listening = false;
+                was_ambient = false;
+                if (!monitoring) {
+                    monitoring = true;
+                    wake_warmup = 8; // Drain speaker tail and calibrate room noise.
+                    ambient_capture_reset(ambient);
+                }
+                if (board_read_audio(pcm, frames) != ESP_OK) {
+                    monitoring = false;
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
+                last_standby_read = esp_timer_get_time();
+                standby_playback_generation = s_playback_generation;
+                if (s_capture_active) { monitoring = false; continue; }
+                if (gateway_client_standby_listening()) {
+                    ++s_wake_reads;
+                    unsigned level;
+                    bool voice = room_vad_detect(&wake_detector, pcm, frames, wake_warmup > 0,
+                        ambient->active && ambient->voice_chunks >= AMBIENT_MIN_VOICE_CHUNKS, &level);
+                    note_wake_level(level);
+                    if (wake_warmup) { --wake_warmup; continue; }
+                    if (voice) ++s_wake_voice_chunks;
+                    for (size_t i = 0; i < out_frames; ++i) downsampled[i] = pcm[i * SAMPLE_RATE / TARGET_RATE];
+                    bool continuing = ambient->chunks + 1 == AMBIENT_MAX_CHUNKS &&
+                                      (voice || ambient->quiet_chunks + 1 < AMBIENT_QUIET_CHUNKS);
+                    unsigned result = ambient_capture_push(ambient, downsampled, voice);
+                    if (result & AMBIENT_STARTED) {
+                        phrase_peak = 0;
+                        levels.count = 0;
+                        preroll = (unsigned)ambient->chunks - 1;
+                    }
+                    if (voice) {
+                        foreground_add(&levels, level);
+                        if (level > phrase_peak) phrase_peak = level;
+                    }
+                    if (result & AMBIENT_READY) {
+                        size_t captured = ambient->chunks;
+                        if (!continuing && ambient->quiet_chunks >= AMBIENT_QUIET_CHUNKS) captured += 5;
+                        if (gateway_client_report_voice(ambient->pcm,
+                                captured * AMBIENT_CHUNK_SAMPLES * sizeof(int16_t),
+                                (ambient->chunks - preroll) * CHUNK_MS, ambient->voice_chunks * CHUNK_MS,
+                                phrase_peak, foreground_reference(&levels), continuing) == ESP_OK)
+                            ++s_wake_sent;
+                        ambient_capture_reset(ambient);
+                    }
+                    continue;
+                }
+                // The desk opened while this 100 ms DMA read was in flight.
+                // Consume it below as the first active block when still current.
+                reuse_read = gateway_client_automatic_activity() && !audio_player_busy();
+                if (!reuse_read) { monitoring = false; continue; }
+            }
+            monitoring = false;
+            if (audio_player_busy() && gateway_client_monitor_playback() &&
+                gateway_client_activity_capture_id(current_id)) {
+                // Drain RX continuously. Only evaluate whole blocks acquired inside
+                // a natural, echo-drained pause in this particular host turn.
+                was_ambient = false;
+                s_ambient_listening = false;
+                const unsigned window = audio_player_listen_window();
+                bool in_window = board_read_audio(pcm, frames) == ESP_OK && window &&
+                                 window == audio_player_listen_window();
+                unsigned level;
+                bool detected = in_window && (gateway_client_automatic_activity() ?
+                    room_vad_detect(&wake_detector, pcm, frames, false, interruption_chunks > 0, &level) &&
+                    level * 100 >= reference * 45 : audio_chunk_has_voice(pcm, frames));
+                if (detected) {
+                    if (++interruption_chunks >= 2) {
+                        gateway_client_barge_in(current_id, window);
+                        interruption_chunks = 0;
+                    }
+                } else {
+                    interruption_chunks = 0;
+                }
+                continue;
+            }
+            interruption_chunks = 0;
             if (ambient != NULL && !audio_player_busy() &&
                 (s_state == APP_STATE_HOSTING || s_state == APP_STATE_INTERRUPTED ||
                  (s_state == APP_STATE_THINKING && gateway_client_host_turn())) &&
                 gateway_client_activity_capture_id(current_id)) {
                 if (!was_ambient || strcmp(current_id, ambient_id) != 0) {
                     ambient_capture_reset(ambient);
-                    warmup_chunks = 3; // Drain stale RX chunks after playback; no echo cancellation yet.
+                    bool fresh_standby = strcmp(current_id, ambient_id) && gateway_client_automatic_activity() &&
+                        last_standby_read && esp_timer_get_time() - last_standby_read <= 350000 &&
+                        standby_playback_generation == s_playback_generation;
+                    warmup_chunks = fresh_standby ? 0 : 3;
+                    last_standby_read = 0;
+                    if (strcmp(current_id, ambient_id)) reference = gateway_client_foreground_reference();
+                    turn = (foreground_turn_t){0};
+                    segment_confirmed = false;
                     s_silence_ms = 0;
                     if (strcmp(current_id, ambient_id) != 0) s_last_hint_at = 0;
                     memcpy(ambient_id, current_id, sizeof(ambient_id));
                     was_ambient = true;
                     if (!gateway_client_host_turn()) set_state(APP_STATE_HOSTING);
                 }
-                if (board_read_audio(pcm, frames) != ESP_OK) {
+                if (!reuse_read && board_read_audio(pcm, frames) != ESP_OK) {
                     s_ambient_listening = false;
                     ambient_capture_reset(ambient);
                     was_ambient = false;
@@ -257,33 +434,56 @@ static void capture_task(void *arg)
                 }
                 if (warmup_chunks > 0) { warmup_chunks--; continue; }
                 if (!atomic_exchange(&s_ambient_listening, true)) refresh_display();
-                const bool voice = audio_chunk_has_voice(pcm, frames);
+                bool automatic = gateway_client_automatic_activity();
+                unsigned level;
+                bool voice = audio_chunk_has_voice(pcm, frames);
+                bool new_speaker_turn = false;
+                if (automatic) {
+                    bool room_voice = room_vad_detect(&wake_detector, pcm, frames, false, turn.onset.speaking, &level);
+                    new_speaker_turn = foreground_update(&turn, room_voice, level, reference, &voice);
+                }
+                if (voice && (!automatic || turn.onset.speaking)) gateway_client_note_voice();
                 for (size_t i = 0; i < out_frames; ++i) {
                     downsampled[i] = pcm[(i * SAMPLE_RATE) / TARGET_RATE];
                 }
                 bool cut = ambient->chunks + 1 == AMBIENT_MAX_CHUNKS &&
                     (voice || ambient->quiet_chunks + 1 < AMBIENT_QUIET_CHUNKS);
                 const unsigned result = ambient_capture_push(ambient, downsampled, voice);
-                if (result & AMBIENT_STARTED) {
+                if (automatic) {
+                    if (result & AMBIENT_STARTED) {
+                        segment_confirmed = turn.onset.speaking;
+                        levels.count = 0;
+                    }
+                    if (voice) foreground_add(&levels, level);
+                    if (new_speaker_turn) segment_confirmed = true;
+                }
+                if (new_speaker_turn || (!automatic && (result & AMBIENT_STARTED))) {
                     gateway_client_ambient_speech(ambient_id);
                     refresh_display();
                 }
                 if (voice) s_silence_ms = 0;
                 else if (s_silence_ms < 25000) s_silence_ms += CHUNK_MS;
                 // A partial contains the whole prefix of the current utterance; a final replaces it.
-                bool partial = gateway_client_periodic_asr() && !(result & AMBIENT_READY) && ambient->active &&
+                bool eligible = !automatic || segment_confirmed;
+                bool partial = eligible && gateway_client_periodic_asr() && !(result & AMBIENT_READY) && ambient->active &&
                     ambient->voice_chunks >= AMBIENT_MIN_VOICE_CHUNKS && ambient->chunks % 20 == 0;
                 if ((result & AMBIENT_READY) || partial) {
-                    if (gateway_client_send_ambient(ambient_id, ambient->pcm,
-                        ambient->chunks * AMBIENT_CHUNK_SAMPLES * sizeof(int16_t), partial, cut) != ESP_OK) {
+                    size_t chunks = ambient->chunks;
+                    // Include the first 500 ms below threshold at a natural
+                    // boundary to preserve quietly pronounced word endings.
+                    if (automatic && !partial && !cut && ambient->quiet_chunks >= AMBIENT_QUIET_CHUNKS)
+                        chunks += 5;
+                    if (eligible && gateway_client_send_ambient(ambient_id, ambient->pcm,
+                        chunks * AMBIENT_CHUNK_SAMPLES * sizeof(int16_t), partial, cut) != ESP_OK) {
                         s_ambient_upload_failures++;
                         ESP_LOGW(TAG, "ambient segment upload failed");
                     }
-                    if (!partial) ambient_capture_reset(ambient);
+                    if (!partial) {
+                        if (automatic && eligible && !reference) reference = foreground_reference(&levels);
+                        ambient_capture_reset(ambient);
+                    }
                 }
                 const int64_t now = esp_timer_get_time();
-                if (gateway_client_vision_enabled() && !gateway_client_host_turn())
-                    gateway_client_request_scene();
                 if (!gateway_client_host_turn() && gateway_client_hints_enabled() && s_silence_ms >= 25000 &&
                     (s_last_hint_at == 0 || now - s_last_hint_at >= 60000000LL) &&
                     gateway_client_hint_request((uint32_t)s_silence_ms) == ESP_OK) {
@@ -300,6 +500,7 @@ static void capture_task(void *arg)
             continue;
         }
         s_ambient_listening = false;
+        monitoring = false;
         if (was_ambient) ambient_capture_reset(ambient);
         was_ambient = false;
         if (!s_capture_requested) {
@@ -308,7 +509,7 @@ static void capture_task(void *arg)
                 set_state(APP_STATE_THINKING);
                 if (gateway_client_end_audio() != ESP_OK) {
                     gateway_client_cancel();
-                    set_state(APP_STATE_ERROR);
+                    set_state(APP_STATE_UPLOAD_ERROR);
                 }
             }
             captured_frames = 0;
@@ -322,7 +523,7 @@ static void capture_task(void *arg)
             }
             ESP_LOGW(TAG, "audio capture failed");
             stop_audio();
-            set_state(APP_STATE_ERROR);
+            set_state(APP_STATE_MIC_ERROR);
             continue;
         }
         if (s_capture_cancelled) {
@@ -345,7 +546,7 @@ static void capture_task(void *arg)
             }
             ESP_LOGW(TAG, "audio send failed");
             stop_audio();
-            set_state(APP_STATE_ERROR);
+            set_state(APP_STATE_UPLOAD_ERROR);
             continue;
         }
         captured_frames += frames;
@@ -379,7 +580,8 @@ static void button_task(void *arg)
         }
         last_trigger[event] = now;
         if (event == 6) {
-            gateway_client_set_vision(!gateway_client_vision_enabled());
+            if (gateway_client_standby()) gateway_client_toggle_standby_camera();
+            else gateway_client_set_vision(!gateway_client_vision_enabled());
             refresh_display();
             continue;
         }
@@ -495,7 +697,7 @@ static void activity_buttons_task(void *arg)
             const bool key1_was_down = (previous & (1u << 1)) != 0;
             const bool key2_was_down = (previous & (1u << 2)) != 0;
             if (!chord && key1_down && key2_down && !key1_long_sent &&
-                gateway_client_activity_state() == ACTIVITY_ACTIVE) {
+                (gateway_client_activity_state() == ACTIVITY_ACTIVE || gateway_client_standby())) {
                 chord = true;
                 chord_sent = false;
                 chord_started = now;
@@ -778,6 +980,44 @@ static esp_err_t http_server_start(void)
     return ESP_OK;
 }
 
+unsigned wifi_scan_status(char nearby[33], int *rssi, unsigned *channel)
+{
+    portENTER_CRITICAL(&s_scan_lock);
+    memcpy(nearby, s_nearby_ssid, sizeof(s_nearby_ssid));
+    *rssi = s_nearby_rssi;
+    *channel = s_nearby_channel;
+    unsigned count = s_scans;
+    portEXIT_CRITICAL(&s_scan_lock);
+    return count;
+}
+
+static void finish_hotspot_scan(void)
+{
+    char match[33] = "";
+    int best = 0, signal = -128;
+    unsigned channel = 0;
+    wifi_ap_record_t ap;
+    uint16_t count = 0;
+    esp_wifi_scan_get_ap_num(&count);
+    for (uint16_t i = 0; i < count && esp_wifi_scan_get_ap_record(&ap) == ESP_OK; ++i) {
+        ap.ssid[sizeof(ap.ssid) - 1] = 0;
+        int score = wifi_candidate_score((const char *)ap.ssid, ICEBREAKER_WIFI_SSID);
+        if (score > 0 && (score > best || (score == best && ap.rssi > signal))) {
+            best = score;
+            signal = ap.rssi;
+            channel = ap.primary;
+            strlcpy(match, (const char *)ap.ssid, sizeof(match));
+        }
+    }
+    esp_wifi_clear_ap_list();
+    portENTER_CRITICAL(&s_scan_lock);
+    memcpy(s_nearby_ssid, match, sizeof(match));
+    s_nearby_rssi = best ? signal : 0;
+    s_nearby_channel = channel;
+    ++s_scans;
+    portEXIT_CRITICAL(&s_scan_lock);
+}
+
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
@@ -788,20 +1028,41 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     }
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        usb_diag_cancel_capture();
-        s_capture_cancelled = true;
-        s_capture_requested = false;
-        gateway_client_cancel();
+        unsigned reason = ((wifi_event_sta_disconnected_t *)event_data)->reason;
+        serial_gateway_wifi_reason(reason);
+        if (!gateway_client_uses_usb()) {
+            usb_diag_cancel_capture();
+            s_capture_cancelled = true;
+            s_capture_requested = false;
+            gateway_client_cancel();
+            set_state(APP_STATE_WIFI_CONNECTING);
+        }
         xEventGroupClearBits(s_wifi_events, BIT0);
-        set_state(APP_STATE_WIFI_CONNECTING);
+        s_missing_ap = reason == WIFI_REASON_NO_AP_FOUND ? s_missing_ap + 1 : 0;
+        if (s_scan_pending) return;
+        int64_t now = esp_timer_get_time();
+        if (s_missing_ap >= 3 && (!s_scan_started || now - s_scan_started >= 30000000)) {
+            s_scan_started = now;
+            s_scan_pending = esp_wifi_scan_start(NULL, false) == ESP_OK;
+            if (s_scan_pending) return;
+        }
         esp_wifi_connect();
-        ESP_LOGW(TAG, "Wi-Fi disconnected; retrying");
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason %u); retrying", reason);
+        return;
+    }
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE && s_scan_pending) {
+        s_scan_pending = false;
+        finish_hotspot_scan();
+        esp_wifi_connect();
         return;
     }
 
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        s_missing_ap = 0;
         xEventGroupSetBits(s_wifi_events, BIT0);
-        set_state(APP_STATE_IDLE);
+        serial_gateway_wifi_reason(0);
+        if (!gateway_client_uses_usb()) set_state(APP_STATE_IDLE);
         http_server_start();
         const ip_event_got_ip_t *event = event_data;
         ESP_LOGI(TAG, "Device HTTP: http://" IPSTR ":%d", IP2STR(&event->ip_info.ip), CONFIG_ICEBREAKER_HTTP_PORT);
@@ -810,11 +1071,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 static esp_err_t wifi_init(void)
 {
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] == '\0') {
-        ESP_LOGW(TAG, "Wi-Fi is not configured; set ICEBREAKER_WIFI_SSID with menuconfig");
-        return ESP_OK;
-    }
-
     s_wifi_events = xEventGroupCreate();
     if (s_wifi_events == NULL) {
         return ESP_ERR_NO_MEM;
@@ -830,13 +1086,13 @@ static esp_err_t wifi_init(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
     wifi_config_t wifi_config = { 0 };
-    strlcpy((char *)wifi_config.sta.ssid, CONFIG_ICEBREAKER_WIFI_SSID,
-            sizeof(wifi_config.sta.ssid));
-    strlcpy((char *)wifi_config.sta.password, CONFIG_ICEBREAKER_WIFI_PASSWORD,
-            sizeof(wifi_config.sta.password));
+    _Static_assert(sizeof(ICEBREAKER_WIFI_SSID) - 1 <= sizeof(wifi_config.sta.ssid), "SSID too long");
+    _Static_assert(sizeof(ICEBREAKER_WIFI_PASSWORD) - 1 <= sizeof(wifi_config.sta.password), "password too long");
+    memcpy(wifi_config.sta.ssid, ICEBREAKER_WIFI_SSID, sizeof(ICEBREAKER_WIFI_SSID) - 1);
+    memcpy(wifi_config.sta.password, ICEBREAKER_WIFI_PASSWORD, sizeof(ICEBREAKER_WIFI_PASSWORD) - 1);
     wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
 
-#if CONFIG_ICEBREAKER_WIFI_AUTH_ENTERPRISE
+#ifdef ICEBREAKER_USE_ENTERPRISE
     ESP_ERROR_CHECK(esp_eap_client_set_username(
         (const unsigned char *)CONFIG_ICEBREAKER_WIFI_USERNAME,
         strlen(CONFIG_ICEBREAKER_WIFI_USERNAME)));
@@ -849,6 +1105,8 @@ static esp_err_t wifi_init(void)
             strlen(CONFIG_ICEBREAKER_WIFI_IDENTITY)));
     }
     ESP_ERROR_CHECK(esp_wifi_sta_enterprise_enable());
+#else
+    if (ICEBREAKER_WIFI_PASSWORD[0] != '\0') wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
 #endif
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -866,6 +1124,7 @@ void app_main(void)
         nvs_result = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_result);
+    gateway_client_load_camera_preference();
 
     ESP_ERROR_CHECK(board_init());
     ESP_ERROR_CHECK(usb_diag_start(camera_capture_callback));
@@ -874,11 +1133,13 @@ void app_main(void)
     ESP_ERROR_CHECK(button_init());
 
     set_state(APP_STATE_BOOT);
-    ESP_ERROR_CHECK(wifi_init());
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] == '\0') {
+    const bool wifi_enabled = ICEBREAKER_WIFI_SSID[0] != '\0';
+    if (wifi_enabled) {
+        ESP_ERROR_CHECK(wifi_init());
+    } else {
         set_state(APP_STATE_IDLE);
     }
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] != '\0') {
+    if (gateway_client_uses_usb() || wifi_enabled) {
         ESP_ERROR_CHECK(gateway_client_start(gateway_event));
     }
 

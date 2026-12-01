@@ -16,6 +16,9 @@ typedef enum {
 esp_err_t audio_player_init(void (*callback)(audio_player_event_t event));
 // Ownership transfers only on ESP_OK. PCM is mono, PCM16LE, 24 kHz.
 esp_err_t audio_player_submit(uint8_t *pcm, size_t length);
+esp_err_t audio_player_submit_host(uint8_t *pcm, size_t length);
+// Nonzero only while a host pause is emitting silence after the echo guard.
+unsigned audio_player_listen_window(void);
 void audio_player_stop(void);
 bool audio_player_busy(void);
 uint32_t audio_player_bytes_written(void);

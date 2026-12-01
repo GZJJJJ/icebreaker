@@ -24,6 +24,10 @@ static bool has_item;
 static bool locked;
 static unsigned starts, voice_writes, drains, stops;
 static bool stop_on_write, fail_write, fail_start;
+static bool interrupt_in_pause;
+static unsigned quiet_windows;
+static const int16_t *expected_host;
+static size_t expected_offset;
 static audio_player_event_t last_event;
 
 QueueHandle_t xQueueCreate(unsigned count, size_t size)
@@ -77,8 +81,18 @@ esp_err_t board_start_audio(void) { ++starts; return fail_start ? ESP_FAIL : ESP
 void board_stop_audio(void) { ++stops; }
 esp_err_t board_play_pcm_mono(const int16_t *samples, size_t count)
 {
-    (void)samples;
     assert(!locked);
+    if (expected_host && samples != s_silence) {
+        assert(samples == expected_host + expected_offset);
+        expected_offset += count;
+    }
+    if (expected_host && samples == s_silence) assert(count == 4800);
+    if (audio_player_listen_window()) {
+        assert(count <= 480);
+        for (size_t i = 0; i < count; ++i) assert(samples[i] == 0);
+        ++quiet_windows;
+        if (interrupt_in_pause) audio_player_stop();
+    }
     if (count == 4800) {
         ++drains;
     } else {
@@ -147,5 +161,27 @@ int main(void)
     run_player();
     assert(frees == 6 && audio_player_failures() == 2 && last_event == AUDIO_PLAYER_FAILED);
     assert(stops >= 6);
+    fail_start = false;
+    int16_t *story = calloc(144000, sizeof(*story));
+    assert(story);
+    for (size_t i = 0; i < 144000; ++i) story[i] = i >= 60000 && i < 74400 ? 0 : 2000;
+    expected_host = story;
+    unsigned initial_drains = drains;
+    assert(audio_player_submit_host((uint8_t *)story, 288000) == ESP_OK);
+    run_player();
+    expected_host = NULL;
+    assert(last_event == AUDIO_PLAYER_FINISHED && expected_offset == 144000);
+    assert(drains == initial_drains + 1 && quiet_windows > 0 && !audio_player_listen_window());
+    quiet_windows = 0;
+    interrupt_in_pause = true;
+    int16_t *host = calloc(60000, sizeof(*host));
+    assert(host);
+    for (size_t i = 0; i < 40000; ++i) host[i] = 2000;
+    for (size_t i = 46000; i < 60000; ++i) host[i] = 2000;
+    uint32_t before = audio_player_bytes_written();
+    assert(audio_player_submit_host((uint8_t *)host, 120000) == ESP_OK);
+    run_player();
+    assert(quiet_windows == 1 && !audio_player_listen_window());
+    assert(last_event == AUDIO_PLAYER_INTERRUPTED && audio_player_bytes_written() - before < 92000);
     puts("PASS: ownership, queued cancel, mid-write cancel, DMA drain, next turn, failures");
 }

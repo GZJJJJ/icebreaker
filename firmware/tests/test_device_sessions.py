@@ -6,6 +6,7 @@ Microphone capture is exercised, but fake providers return silent TTS; no cloud 
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import json
 import os
 from pathlib import Path
@@ -55,9 +56,10 @@ async def run(url):
         raise AssertionError("Unexpected provider HTTP request")
 
     os.environ["ICEBREAKER_MOCK"] = "0"
+    os.environ["ICEBREAKER_HANDS_FREE"] = "0"  # Manual-session bench exercises the physical override path.
     gateway.load_api_key = lambda: "offline-test"
-    gateway.SiliconFlowAsrProvider = FakeAsr
-    gateway.SiliconFlowLlmProvider = FakeLlm
+    gateway.make_asr_provider = lambda *args: FakeAsr()
+    gateway.make_llm_provider = FakeLlm
     gateway.synthesize_with_fallback = silent_tts
     connections = set()
     accepted = 0
@@ -190,7 +192,9 @@ async def run(url):
         def next_theme(theme):
             return themes[(themes.index(theme) + 1) % len(themes)]
 
-        async with serve(handler, "0.0.0.0", 8765):
+        async with serve(handler, "0.0.0.0", 8765) as listener, AsyncExitStack() as cleanup:
+            for transport in await gateway.start_discovery(listener):
+                cleanup.callback(transport.close)
             await wait_for("/api/stats", lambda data: data["connected"] and accepted > 0, 20)
             await state("idle")
             await assert_capture_quiet()

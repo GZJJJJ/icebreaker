@@ -2,7 +2,7 @@
 
 新版的固定节奏识别、主持接话、视觉授权和记忆回收见[桌面主持原型实施方案](../docs/HOSTING_PROTOTYPE.md)。下文的 `IBAMBI1` 是仍支持的旧固件协议；新版固件可发送 `IBAMBI2` 草稿和终稿。
 
-当前是软件联调阶段的 Gateway，默认使用 Mock provider；设备不直接接触云厂商 API 密钥。
+`start.ps1` 默认运行真实服务，加 `-Mock` 可运行离线协议测试。设备只持有热点凭据，模型密钥在电脑端读取。
 
 ## 启动
 
@@ -12,9 +12,9 @@ cd gateway
 .\start.ps1
 ```
 
-Gateway 使用独立 `.venv` 和 Python 3.12.12；启动不依赖 PATH 中 `python` 的排序，也不改动 Anaconda。Anaconda 的 websockets 16 / pytest 9 不满足当前约束，缺少 `pytest-asyncio` 时测试也不会运行。
+Gateway 使用独立 `.venv` 和 Python 3.12。项目脚本会检查依赖版本。
 
-默认监听 `ws://127.0.0.1:8765`。
+本机的 `.env` 已设 `ICEBREAKER_SERIAL_PORT=COM5`。`start.ps1` 会打开该串口，以 921600 波特率与板上的 CH343 通信，并在回环地址提供调试面板。电脑和设备可在不同网络。可用 `-SerialPort COM5` 显式选端口，`-NoHandsFree` 可关闭自动待客。沿用无线网关的其他设备可用 `-SerialPort ''` 启动局域网模式；该模式支持 UDP 38765 自动发现。
 
 实机使用真实 Provider，可从项目根目录运行：
 
@@ -22,11 +22,11 @@ Gateway 使用独立 `.venv` 和 Python 3.12.12；启动不依赖 PATH 中 `pyth
 .\gateway\start.ps1
 ```
 
-此脚本固定使用 SenseVoice、指定 DeepSeek 和 Edge TTS，监听可信内网的 8765 端口。
+本机配置使用 Windows 中文听写、阿里专属部署和 Windows 本地中文语音合成。项目根目录的 `.env` 中设置 `ICEBREAKER_TTS_PROVIDER=windows` 即可直接使用本机语音。`auto` 是默认值，优先使用 Edge，Windows 上在线合成失败时会回退到本机中文语音。已配置 SiliconFlow ASR Key 的环境会使用 SenseVoice 转写。
 Gateway 必须在电脑上持续运行；关闭运行它的终端后，设备无法对话。脚本不安装系统服务、不设置开机自启。
 设备在服务恢复后自动重连；正常 CLOSE 和网络异常均会重连，收到 `gateway.ready` 后空闲状态恢复。
 
-### 通过电脑共享网络和代理
+### 可选的无线接入方式
 
 Windows 移动热点共享电脑当前的联网适配器。使用 2.4 GHz 热点让 ESP32-S3 接入，固件中的 Gateway 地址填写热点虚拟网卡的 IPv4 地址和服务端口。电脑端 Gateway 只监听本机和热点接口，设备音视频走热点到 Gateway，UVC 检测留在本机。
 
@@ -37,7 +37,7 @@ Windows 移动热点共享电脑当前的联网适配器。使用 2.4 GHz 热点
 & .\gateway\.venv\Scripts\pythonw.exe .\gateway\camera_preview.py --port 8766
 ```
 
-`-Proxy` 或环境变量 `ICEBREAKER_PROXY_URL` 同时作用于 SiliconFlow ASR/LLM 和 Edge TTS。配置显式代理后，这些请求失败会报告错误，且不会改为直连。仅验证摄像头时可加 `-Mock`，这个模式无需配置云端 API Key。
+`-Proxy` 或环境变量 `ICEBREAKER_PROXY_URL` 可配置在线模型、ASR 和 Edge TTS 使用的代理。仅验证摄像头时可加 `-Mock`。
 
 启动后打开 `http://127.0.0.1:8765/` 可进入本地调试面板。面板通过独立的 `/debug` WebSocket
 旁听所选设备的新事件，内存显示 `asr.final`、`llm.delta`、`hint.suggestion`、处理耗时和错误；不回放历史，不转发音频，也不写入对话或图片文件。
@@ -55,7 +55,13 @@ Windows 移动热点共享电脑当前的联网适配器。使用 2.4 GHz 热点
 
 需要先重启 Gateway 才能加载面板代码。对话文字可配合旧固件查看；手动拍照必须构建并烧录新版固件，旧固件会显示“快照需更新固件”，不会发送拍摄指令。
 调试订阅队列最多 128 条，页面仅保留最新一轮文字和最近 100 个事件；慢订阅发生丢帧时会清空不完整文字并提示。
-调试面板不落盘不等于整条语音链路不落盘：现有 TTS 仍会创建并清理临时音频文件，ASR/LLM/TTS 仍使用各自云服务。
+面板显示的数据仅保存在内存中。Edge TTS 会创建并清理临时音频文件。Windows 本机听写在电脑上处理语音；启用 SenseVoice 时，相应音频片段会上传到云 ASR。阿里模型接收当前请求及相关文字上下文。
+
+开启会话视觉后，网关在对话开始及连续两次采样确认可见人数增加时，各发送一张设备场景 JPEG 给阿里视觉模型。默认使用 `qwen3-vl-plus`，可用 `ICEBREAKER_ALIYUN_VISION_MODEL` 指定该服务支持的其他视觉模型。网关将返回的环境、物品和动作摘要放入本场后续回复和冷场话题的提示词中，标注拍摄时间距今多久。暂停、关视觉和结束会话会清除摘要。
+
+会话中，视觉模型根据画面选择 15、30、60 或 90 秒后复看；到期后使用下一张有效的活动采样帧。需要看现场的问题可触发一次即时拍摄。明确的看图指令直接拍，其他聊天由阿里模型根据提示词决定是否调用拍照工具。网关以单次请求编号匹配新照片。摄像头关闭或没有取得新照片时会说明原因。回忆刚才的画面时使用已有摘要。
+
+每次上传会话照片给读图模型时，同一条消息也附上该 JPEG 检测到的人脸数，以及按脸中心从左到右排列的表情估计，脸部太小和不确定的结果均保留。普通聊天可参考近 16 秒的人数和表情汇总以及已完成的场景摘要。单独的调试快照和预览不会触发云端读图。
 
 ## 活动基础旁听
 
@@ -63,19 +69,20 @@ Windows 移动热点共享电脑当前的联网适配器。使用 2.4 GHz 热点
 
 新固件自动上传 VAD 切出的语音片段，Gateway 只做 ASR 并更新最近 12 段、每段最多 500 字的内存上下文，不对每段调用 LLM/TTS。冷场建议与 K0 回复均可参考这些聊天内容；不识别说话人身份。暂停取消在途转写和排队片段，结束/断线清除活动内容，恢复后使用新 ID 拒绝迟到音频。
 
-沿用 SenseVoice 云 ASR，每段最长等待 20 秒。队列仅容纳一个在途请求和一个最新待识别片段，过载替换旧片段并报告 `ambient.gap`，不承诺转写完整或延迟已改善。K0 问答优先，会取消在途旁听识别；设备处理主动问答和播报期间暂停旁听，尚不具备全双工回声消除。
+每段 ASR 最长等待 20 秒。队列容纳一个在途请求和一个最新待识别片段，过载跳过窗口时可报告 `ambient.gap`。K0 问答优先。主动播报在自然停顿处使用短暂的本地听音窗口判断是否让话。
 
 面板“同桌聊天转写”显示最新一段和 `audio_ms/asr_ms`，与“语音识别原文 / AI 回复”分开；ASR 错误不会结束活动或自动重放旧语音。“清空面板”只清显示，不停止设备旁听；停止使用 K2 结束或 `/api/activity` 暂停。
 
 协议：`ambient.speech` 撤销旧冷场建议；binary `IBAMBI1\0` + 32 字节 `activity_id` + PCM 是上下文片段，不得按 K0 问答 PCM 处理。`ambient.final/error/gap` 只供状态/调试，设备不会把它们当成主动回复。
 
-`API.txt` 可包含 `SiliconFlow：<API Key>`，Gateway 会读取此文件；环境变量 `SILICONFLOW_API_KEY` 优先级更高。选择当前账户有权限的免费 LLM 模型 ID：
+`ICEBREAKER_ALIYUN_API_KEY` 从环境变量或仓库根目录的本地 `.env` 读取。使用专属部署时，在同一处设置 `ICEBREAKER_ALIYUN_BASE_URL` 为该部署的 HTTPS 兼容接口地址。`ICEBREAKER_ALIYUN_MODEL` 可指定部署的聊天模型。自动选择会优先使用服务列出的 `qwen-flash`。
+
+首次克隆后，如需在预览和视觉问答中显示表情，请把 [FER+ 模型](https://media.githubusercontent.com/media/onnx/models/main/validated/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-8.onnx) 下载到 `vision_module/models/emotion-ferplus-8.onnx`。缺少模型时仍能检测人脸，表情显示为“不确定”。
+
+以下命令从项目根目录检查实际配置。
 
 ```powershell
-$env:ICEBREAKER_MOCK="0"
-$env:SILICONFLOW_ASR_MODEL="FunAudioLLM/SenseVoiceSmall"
-$env:SILICONFLOW_MODEL="deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
-& .\.venv\Scripts\python.exe .\server.py
+& .\gateway\.venv\Scripts\python.exe .\gateway\check_env.py --providers
 ```
 
 ## 协议最小闭环
@@ -97,7 +104,7 @@ Gateway 返回：
 - `reply.stage`（`asr/llm/tts/sending`，附 `elapsed_ms`，不包含语音内容）
 - `reply.metrics`（本轮各阶段毫秒数、结果代码、音频字节数；不包含密钥或识别文本）
 - `tts.start`（`sample_rate:24000`，`format:pcm_s16le`）
-- `tts.audio`（每帧最多 3200 bytes，base64 PCM16；Mock 为静音帧，真实模式来自 Edge TTS）
+- `tts.audio`（每帧最多 3200 bytes，base64 PCM16；Mock 为静音帧，真实模式使用配置的合成器）
 - `tts.end`（整段发送完毕，设备转交本地播放器）
 - `error`
 
@@ -147,5 +154,4 @@ node --test gateway/tests/test_debug_ui.cjs
 
 此测试使用 DOM stub，不等于真实浏览器目视验收；Gateway 测试另覆盖真实本地 HTTP/WebSocket 连接、权限、事件转发和快照封装。
 
-ASR 使用 SiliconFlow 的 OpenAI-compatible `POST /v1/audio/transcriptions`，默认模型为
-`FunAudioLLM/SenseVoiceSmall`。当前是整句上传，不是连续流式 ASR。TTS 默认使用免密的 Edge 在线语音，并通过 `imageio-ffmpeg` 将 MP3 转为 PCM16，不要求系统单独安装 `ffmpeg`。
+可选云 ASR 使用 SiliconFlow 的 `POST /v1/audio/transcriptions`，默认模型为 `FunAudioLLM/SenseVoiceSmall`。Windows 无该服务密钥时由已安装的中文语音识别器处理。在线语音合成使用 Edge，并通过 `imageio-ffmpeg` 转为 PCM16。

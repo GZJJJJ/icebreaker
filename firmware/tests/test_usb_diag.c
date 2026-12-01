@@ -21,6 +21,10 @@ static int mode;
 static jmp_buf idle;
 static unsigned opens, starts, closes, callbacks, successes, frames;
 static bool streaming;
+static bool test_preview;
+static bool test_recovery;
+static unsigned recovery_requests, power_changes;
+static unsigned preview_frames;
 static int64_t now;
 static const char *id = "0123456789abcdef0123456789abcdef";
 
@@ -41,11 +45,18 @@ esp_err_t usb_host_install(const usb_host_config_t *config) { (void)config; retu
 esp_err_t usb_host_lib_handle_events(uint32_t timeout, uint32_t *flags)
 { (void)timeout; *flags = 0; return ESP_OK; }
 void usb_host_device_free_all(void) {}
+esp_err_t usb_host_lib_set_root_port_power(bool enable)
+{
+    assert(test_recovery && enable == (power_changes == 1));
+    ++power_changes;
+    return ESP_OK;
+}
 esp_err_t uvc_host_install(const uvc_host_driver_config_t *config) { (void)config; return ESP_OK; }
 esp_err_t uvc_host_stream_open(const uvc_host_stream_config_t *config, uint32_t timeout, uvc_host_stream_hdl_t *stream)
 {
     assert(config->vs_format.h_res == 320 && timeout == 5000);
     ++opens;
+    if (test_recovery && power_changes < 2) return ESP_ERR_NOT_FOUND;
     if (mode == CANCEL_OPEN) usb_diag_cancel_capture();
     *stream = (void *)1;
     return mode == OPEN_FAIL ? ESP_FAIL : ESP_OK;
@@ -60,7 +71,17 @@ int64_t esp_timer_get_time(void) { return now; }
 static void vTaskDelay(uint32_t ticks)
 {
     now += ticks * 1000;
-    if (!s_capture_busy) longjmp(idle, 1);
+    if (!s_capture_busy) {
+        if (test_recovery && ++recovery_requests < 4) {
+            assert(usb_diag_request_capture(id) == ESP_OK);
+            return;
+        }
+        if (test_preview && streaming) {
+            if (preview_frames == 1) assert(usb_diag_request_preview(id) == ESP_OK);
+            return; // No further request after frame two: exercise stream expiry.
+        }
+        longjmp(idle, 1);
+    }
     if (!streaming) return;
     if (mode == CANCEL_STREAM) { usb_diag_cancel_capture(); return; }
     if (mode == TRANSFER_ERROR) {
@@ -68,7 +89,7 @@ static void vTaskDelay(uint32_t ticks)
         stream_callback(&error, NULL);
     }
     if (mode != VALID) return;
-    uint8_t bytes[] = {0xff, 0xd8, 0, 0, 0xff, 0xd9};
+    uint8_t bytes[] = {0xff, 0xd8, 0, 0, 0xff, 0xd9, 0, 0};
     uvc_host_frame_t frame = {.data = bytes, .data_len = ++frames == 1 ? 3 : sizeof(bytes),
                               .vs_format = {320, 240, 25, 1}};
     assert(frame_callback(&frame, NULL));
@@ -77,7 +98,8 @@ static void vTaskDelay(uint32_t ticks)
 static void callback(const char *capture_id, const uint8_t *data, size_t length, unsigned width, unsigned height)
 {
     ++callbacks;
-    assert(strcmp(capture_id, id) == 0 && !streaming);
+    assert(strcmp(capture_id, id) == 0 && streaming == test_preview);
+    if (test_preview) ++preview_frames;
     if (data) {
         ++successes;
         assert(length == 6 && width == 320 && height == 240);
@@ -110,5 +132,16 @@ int main(void)
     assert(usb_diag_request_capture(id) == ESP_OK);
     run_task();
     assert(successes == 2);
+    test_preview = true;
+    unsigned starts_before_preview = starts;
+    assert(usb_diag_request_preview(id) == ESP_OK);
+    run_task();
+    assert(preview_frames == 2 && starts == starts_before_preview + 1);
+    test_preview = false;
+    test_recovery = true;
+    unsigned before_recovery = successes;
+    assert(usb_diag_request_capture(id) == ESP_OK);
+    run_task();
+    assert(power_changes == 2 && successes == before_recovery + 1);
     puts("PASS: no boot capture, consent ID, busy, queued/active cancel, copy ownership, timeout, errors, repeat");
 }

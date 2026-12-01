@@ -352,7 +352,7 @@ static esp_err_t lcd_init(void)
 
 esp_err_t board_display_status(const char *status, const char *theme, bool hints_enabled)
 {
-    return board_display_hint(status, theme, hints_enabled, false, NULL, false, "同桌", "", false, false);
+    return board_display_hint(status, theme, hints_enabled, false, NULL, false, "同桌", "", false, false, "");
 }
 
 extern const uint8_t display_font[] asm("_binary_icebreaker_text16_bin_start");
@@ -378,7 +378,8 @@ static void lcd_dynamic_text(const char *text, int x, int y, uint16_t color)
 
 esp_err_t board_display_hint(const char *status, const char *theme, bool hints_enabled,
                              bool activity_active, const uint16_t *hint_text, bool suggestion,
-                             const char *scene, const char *scene_feedback, bool vision, bool listening_now)
+                             const char *scene, const char *scene_feedback, bool vision, bool listening_now,
+                             const char *vision_note)
 {
     if (s_lcd_panel == NULL || s_lcd_mutex == NULL || s_lcd_frame == NULL || status == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -444,7 +445,8 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
     else if (strcmp(status, "thinking") == 0) label = thinking;
     else if (strcmp(status, "speaking") == 0) label = speaking;
     else if (strcmp(status, "interrupted") == 0) { label = interrupted; label_count = 3; }
-    else if (strcmp(status, "error") == 0) label = error;
+    else if (strstr(status, "error") != NULL) label = error;
+    else if (strcmp(status, "disconnected") == 0) { label = connecting; label_count = 3; }
     else if (strcmp(status, "paused") == 0) label = paused;
     else if (strcmp(status, "hosting") == 0) { label = hosting; label_count = 3; }
     else if (strcmp(status, "hint") == 0) { label = hint; label_count = 3; }
@@ -456,22 +458,28 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
     lcd_text_zh(title, 4, 16, 12, 1, rgb565(220, 235, 245));
     lcd_text_zh(theme_glyphs, theme_count, 232, 12, 1, rgb565(150, 170, 190));
     lcd_dynamic_text(scene, 152, 12, accent);
-    if (activity_active) lcd_dynamic_text(vision ? "镜开" : "镜关", 98, 12, accent);
+    bool waiting = !strcmp(status, "standby");
+    if (activity_active || waiting) lcd_dynamic_text(vision ? "镜开" : "镜关", 98, 12, accent);
     if (has_card) {
         lcd_dynamic_text(has_hint ? "新话题 · 仅文字提示" : "当前话题 · K1 换题", 24, 49, accent);
         uint16_t foreground = rgb565(241, 245, 250);
         display_text_layout(hint_text, 24, 77, 272, has_hint ? 5 : 3, lcd_dynamic_glyph, &foreground);
-        if (!has_hint) lcd_dynamic_text(vision ? "每分钟拍照中·长按双键关闭" :
-            "长按K1+K2授权每分钟本机数脸", 18, 155, accent);
+        if (!has_hint) lcd_dynamic_text(vision_note, 18, 155, accent);
     } else {
         lcd_text_zh(label, label_count, 24, 60, 2, accent);
-        lcd_dynamic_text(strcmp(status, "hosting") == 0 ? "你们自由聊，我在旁边。" :
+        lcd_dynamic_text(waiting ? (vision ? "走近镜头或自然说话即可开聊" : "直接说话即可开始聊天") :
+                         strcmp(status, "hosting") == 0 ? "你们自由聊，我在旁边。" :
+                         strcmp(status, "ended") == 0 ? "本桌已结束·短按K2重新加入" :
                          strcmp(status, "paused") == 0 ? "活动已暂停，语音上传已停止" :
-                         strcmp(status, "error") == 0 ? "暂时遇到问题，请检查连接" :
+                         strcmp(status, "mic_error") == 0 ? "本轮录音中断，稍后可再说" :
+                         strcmp(status, "upload_error") == 0 ? "本轮语音传输中断，稍后可再说" :
+                         strcmp(status, "error") == 0 ? "本轮回复未完成，稍后可再说" :
+                         strcmp(status, "disconnected") == 0 ? "等待电脑网关重新连接" :
                          strcmp(status, "thinking") == 0 ? "正在处理，请稍候" :
                          strcmp(status, "speaking") == 0 ? "按 K0 可立即打断" :
-                         "加入前请告知语音云端处理", 24, 107, rgb565(220, 235, 245));
-        lcd_dynamic_text(!activity_active && strcmp(status, "paused") != 0 ?
+                         "加入后语音经网关处理", 24, 107, rgb565(220, 235, 245));
+        lcd_dynamic_text(waiting ? (vision ? "每4秒本机数脸·双键关镜" : "镜头已关·双键可开启") :
+                         !activity_active && strcmp(status, "paused") != 0 ?
                          "全员许可后长K2拍一张数脸" :
                          hints_enabled ? "长K1关闭轻提示" : "长K1开启轻提示",
                          24, 157, rgb565(150, 170, 190));
@@ -479,14 +487,17 @@ esp_err_t board_display_hint(const char *status, const char *theme, bool hints_e
 #ifdef ICEBREAKER_TEXT_UI_TEST
     lcd_dynamic_text("文字验收 · 不采音、不播音", 16, 193, rgb565(182, 196, 212));
 #else
-    lcd_dynamic_text(strcmp(status, "listening") == 0 ? "录音上传中·再按K0结束本轮" :
-                     activity_active && listening_now ? "云端转写·长K1提示 长K2暂停" :
+    lcd_dynamic_text(waiting ? "自动开聊后语音经网关转写" :
+                     strcmp(status, "listening") == 0 ? "录音上传中·再按K0结束本轮" :
+                     activity_active && listening_now ? "分段转写·长K1提示 长K2暂停" :
                      activity_active ? "旁听暂时停止" : strcmp(status, "paused") == 0 ?
                      "已暂停·长K2恢复 短K2结束" : scene_feedback,
                       16, 193, rgb565(182, 196, 212));
 #endif
-    lcd_text("K0", 16, 220, 1, rgb565(150, 170, 190));
-    lcd_text_zh(talk, 2, 36, 217, 1, rgb565(150, 170, 190));
+    if (strcmp(status, "ended") != 0 && strcmp(status, "paused") != 0) {
+        lcd_text("K0", 16, 220, 1, rgb565(150, 170, 190));
+        lcd_text_zh(talk, 2, 36, 217, 1, rgb565(150, 170, 190));
+    }
     lcd_text("K1", 116, 220, 1, rgb565(150, 170, 190));
     if (has_hint) lcd_dynamic_text("收起", 136, 217, accent);
     else if (activity_active) lcd_dynamic_text("换题", 136, 217, rgb565(150, 170, 190));
@@ -603,6 +614,13 @@ static esp_err_t audio_init(void)
         s_codec = NULL;
         return ESP_OK;
     }
+    // The ATK-DNESP32S3-BOX ES8311 reference uses 30 dB. This driver's
+    // input gain controls ADC scale (0x16); 7 dB selects only the 6 dB step.
+    int gain_result = esp_codec_dev_set_in_gain(s_codec, 30.0f);
+    int scale = -1;
+    if (gain_result != ESP_CODEC_DEV_OK ||
+        esp_codec_dev_read_reg(s_codec, 0x16, &scale) != ESP_CODEC_DEV_OK || (scale & 7) != 5)
+        ESP_LOGE(TAG, "ES8311 input gain verification failed: result=%d reg16=%d", gain_result, scale);
     const int diagnostic_registers[] = {0x09, 0x0A, 0x14, 0x15, 0x16, 0x17, 0x1B, 0x1C};
     for (size_t i = 0; i < sizeof(diagnostic_registers) / sizeof(diagnostic_registers[0]); ++i) {
         int value = 0;
@@ -610,10 +628,9 @@ static esp_err_t audio_init(void)
             ESP_LOGI(TAG, "ES8311 reg 0x%02x = 0x%02x", diagnostic_registers[i], value);
         }
     }
-    const int gain_result = esp_codec_dev_set_in_gain(s_codec, 7.0f);
     esp_codec_dev_set_out_vol(s_codec, 60);
     esp_codec_dev_set_out_mute(s_codec, true);
-    ESP_LOGI(TAG, "ES8311 ready in duplex mode, muted, volume 60%%, input gain result=%d", gain_result);
+    ESP_LOGI(TAG, "ES8311 duplex ready, output muted, input gain reg16=%d (30 dB expects 5)", scale);
     ESP_LOGI(TAG, "I2S channels ready: BCLK=%d WS=%d DIN=%d DOUT=%d",
              AUDIO_BCLK, AUDIO_WS, AUDIO_DIN, AUDIO_DOUT);
     return ESP_OK;

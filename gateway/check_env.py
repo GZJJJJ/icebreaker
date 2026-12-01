@@ -31,6 +31,16 @@ def main() -> int:
         print("\n".join(f"- {failure}" for failure in failures), file=sys.stderr)
         return 1
     print(f"Gateway environment OK: {sys.executable} ({sys.version.split()[0]})")
+    if "--providers" in sys.argv:
+        import httpx
+        from providers import load_api_key, make_asr_provider, make_llm_provider
+        try:
+            chat = make_llm_provider()
+        except (ValueError, httpx.InvalidURL):
+            print("Invalid chat provider or endpoint. Check ICEBREAKER_LLM_PROVIDER and ICEBREAKER_ALIYUN_BASE_URL.", file=sys.stderr)
+            return 1
+        print(f"Chat model: {chat.model or 'auto-discovery'}; dedicated key {'configured' if chat.api_key else 'missing'}")
+        print(f"Speech recognition: {type(make_asr_provider(load_api_key())).__name__}")
     return 0
 
 

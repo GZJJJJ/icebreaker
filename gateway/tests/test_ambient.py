@@ -76,7 +76,7 @@ async def test_stop_cancels_asr_and_discards_pending_and_late_text(monkeypatch, 
             entered.set()
             await asyncio.Event().wait()
 
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
     ws, session = Socket(), server.Session(mock=False)
     await event(ws, session, "activity.start", consent=True)
     await server.handle_message(ws, session, packet(session))
@@ -101,7 +101,7 @@ async def test_slow_asr_has_one_active_and_latest_pending(monkeypatch):
             await release.wait()
             return str(pcm[0])
 
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
     ws, session = Socket(), server.Session(mock=False)
     await event(ws, session, "activity.start", consent=True)
     for value in range(1, 5):
@@ -131,8 +131,8 @@ async def test_hints_wait_for_transcription_and_use_table_context(monkeypatch):
             contexts.append(kwargs["context"])
             yield "你最想去哪里露营？"
 
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
-    monkeypatch.setattr(server, "SiliconFlowLlmProvider", Llm)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
+    monkeypatch.setattr(server, "make_llm_provider", Llm)
     ws, session = Socket(), server.Session(mock=False)
     await event(ws, session, "activity.start", consent=True, hints_enabled=True)
     await server.handle_message(ws, session, packet(session))
@@ -166,7 +166,7 @@ async def test_asr_failure_does_not_stop_activity_or_emit_reply(monkeypatch, fai
         async def transcribe(self, pcm):
             if failure == "provider": raise ValueError("private provider detail")
             await asyncio.Event().wait()
-    monkeypatch.setattr(server, "SiliconFlowAsrProvider", Asr)
+    monkeypatch.setattr(server, "make_asr_provider", Asr)
     monkeypatch.setattr(server, "AMBIENT_ASR_TIMEOUT_SECONDS", 0.01)
     ws, session = Socket(), server.Session(mock=False)
     await event(ws, session, "activity.start", consent=True)
@@ -185,7 +185,7 @@ async def test_asr_failure_does_not_stop_activity_or_emit_reply(monkeypatch, fai
 @pytest.mark.asyncio
 async def test_speech_cancels_pending_hint_but_not_ambient_asr(monkeypatch):
     entered, cancelled = asyncio.Event(), asyncio.Event()
-    async def slow_hint(session):
+    async def slow_hint(session, ws):
         entered.set()
         try:
             await asyncio.Event().wait()
