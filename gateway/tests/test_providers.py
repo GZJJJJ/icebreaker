@@ -414,3 +414,30 @@ async def test_camera_router_failure_continues_the_chat_turn(monkeypatch):
     reply = [part async for part in model.reply("刚才聊了什么？", history=history, look_now=unexpected_capture)]
     assert reply == ["刚才在聊野餐。"]
     assert len(requests) == 2 and requests[1]["messages"][-2] == history[0]
+
+
+@pytest.mark.asyncio
+async def test_look_router_uses_last_exchange_and_returns_one_camera_answer(monkeypatch):
+    history = [
+        {"role": "user", "content": "更早在聊电影。"},
+        {"role": "assistant", "content": "嗯。"},
+        {"role": "user", "content": "我在挑杯子。"},
+        {"role": "assistant", "content": "给我看看？"},
+    ]
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        decision_input = json.loads(body["messages"][-1]["content"])
+        assert decision_input == {"上一轮对话": history[-2:], "本轮要判断的话": "这个呢？"}
+        calls.append("decision")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "LOOK"}}]})
+
+    async def capture():
+        calls.append("photo")
+        return "蓝色这只挺合适。"
+
+    monkeypatch.setattr(providers, "cloud_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    model = providers.CompatibleChatProvider("test", "chat", "https://deployment.example")
+    assert [part async for part in model.reply("这个呢？", history=history, look_now=capture)] == ["蓝色这只挺合适。"]
+    assert calls == ["decision", "photo"]
