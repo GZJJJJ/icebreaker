@@ -368,3 +368,13 @@ async def test_visual_reply_sends_history_and_returns_separate_spoken_line_and_o
     monkeypatch.setattr(providers, "_credential", lambda *args: "test")
     assert await providers.answer_visual_question(b"photo", question, labels=("微笑",), history=history,
                                                   context=context) == ("蓝色正合他意，配包咖啡豆就齐了。", "手中有个蓝杯子。")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("delay", "expected"), [(15, 15), (90, 90), (0, 30), (900, 30), ("15", 30)])
+async def test_scene_refresh_rejects_out_of_policy_intervals(monkeypatch, delay, expected):
+    async def read(*args, **kwargs):
+        return json.dumps({"description": "桌上有书。", "next_seconds": delay})
+
+    monkeypatch.setattr(providers, "read_scene", read)
+    assert await providers.describe_scene(b"frame", labels=()) == ("桌上有书。", expected)
