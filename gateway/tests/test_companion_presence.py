@@ -378,3 +378,18 @@ async def test_followup_needs_success_and_stable_audience_through_delivery(monke
     p.followup_until = time.monotonic() + 25
     await event(ws, s, "session.interrupt")
     assert not p.followup_until
+
+
+def test_expired_welcome_is_not_spoken_after_conversation_quiets():
+    observers = presence.Presence()
+    for when, count in [(0, 1), (4, 1), (8, 2), (12, 2)]:
+        observers.observe(count, when)
+
+    resume_at = 12 + presence.WELCOME_WINDOW_SECONDS + 1
+    observers.quiet_after = resume_at
+    for when in range(16, resume_at, 4):
+        observers.observe(2, when)
+        assert observers.automatic_line("pair", when) is None
+    observers.observe(2, resume_at)
+    assert observers.automatic_line("pair", resume_at) is None
+    assert observers.welcome_at is None
