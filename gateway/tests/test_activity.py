@@ -234,3 +234,16 @@ def test_history_has_bounded_memory():
         activity.remember(str(i) * 3000, "x" * 3000)
     assert len(activity.history) == MAX_HISTORY_TURNS * 2
     assert all(len(message["content"]) <= MAX_MESSAGE_CHARS for message in activity.history)
+
+
+def test_evicted_dialogue_remains_recallable_only_at_the_same_table():
+    activity = Activity(state="active")
+    activity.remember("野餐地点选好了吗？", "约在北门草坪。")
+    for i in range(MAX_HISTORY_TURNS):
+        activity.remember(f"新话题 {i}", "接着聊。")
+
+    assert all("北门草坪" not in message["content"] for message in activity.history)
+    assert "北门草坪" in activity.context("野餐地点在哪儿？")
+    assert "北门草坪" not in activity.context("你喜欢哪部电影？")
+    activity.end()
+    assert "北门草坪" not in activity.context("野餐地点在哪儿？")
