@@ -391,3 +391,26 @@ async def test_visual_suggestion_does_not_become_a_missing_observation(monkeypat
         b"frame", "给它起个外号？", labels=(), history=[], context="")
     assert spoken == "叫它登月杯吧！"
     assert note == ""
+
+
+@pytest.mark.asyncio
+async def test_camera_router_failure_continues_the_chat_turn(monkeypatch):
+    requests = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            return httpx.Response(503)
+        delta = {"choices": [{"delta": {"content": "刚才在聊野餐。"}}]}
+        return httpx.Response(200, text="data: " + json.dumps(delta) + "\n\ndata: [DONE]\n\n")
+
+    async def unexpected_capture():
+        pytest.fail("an unavailable camera router must not request a photo")
+
+    monkeypatch.setattr(providers, "cloud_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    model = providers.CompatibleChatProvider("test", "chat", "https://deployment.example")
+    history = [{"role": "user", "content": "周末一起野餐吧。"}]
+    reply = [part async for part in model.reply("刚才聊了什么？", history=history, look_now=unexpected_capture)]
+    assert reply == ["刚才在聊野餐。"]
+    assert len(requests) == 2 and requests[1]["messages"][-2] == history[0]
