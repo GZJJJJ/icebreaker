@@ -378,3 +378,16 @@ async def test_scene_refresh_rejects_out_of_policy_intervals(monkeypatch, delay,
 
     monkeypatch.setattr(providers, "read_scene", read)
     assert await providers.describe_scene(b"frame", labels=()) == ("桌上有书。", expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observation", [None, [], "   "])
+async def test_visual_suggestion_does_not_become_a_missing_observation(monkeypatch, observation):
+    async def read(*args, **kwargs):
+        return json.dumps({"reply": "叫它登月杯吧！", "observation": observation})
+
+    monkeypatch.setattr(providers, "read_scene", read)
+    spoken, note = await providers.answer_visual_question(
+        b"frame", "给它起个外号？", labels=(), history=[], context="")
+    assert spoken == "叫它登月杯吧！"
+    assert note == ""
