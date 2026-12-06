@@ -24,3 +24,15 @@ def test_missing_expression_model_keeps_face_boxes(monkeypatch):
     monkeypatch.setattr(scene_vision, "expression_model", unavailable)
     _, labeled = scene_vision.labeled_faces(b"frame")
     assert labeled == [(box, "不确定") for box in boxes]
+
+
+def test_clipped_face_uses_visible_size_before_inference(monkeypatch):
+    import numpy as np
+
+    def unexpected_inference():
+        raise AssertionError("an undersized crop must not load the expression model")
+
+    monkeypatch.setattr(scene_vision, "expression_model", unexpected_inference)
+    gray = np.zeros((240, 320), dtype=np.uint8)
+    # The proposed box is 80 pixels wide, but only 20 pixels are in frame.
+    assert scene_vision.expression(gray, (300, 50, 80, 70)) == "脸部太小"
