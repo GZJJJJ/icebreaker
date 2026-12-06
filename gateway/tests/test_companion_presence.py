@@ -393,3 +393,38 @@ def test_expired_welcome_is_not_spoken_after_conversation_quiets():
     observers.observe(2, resume_at)
     assert observers.automatic_line("pair", resume_at) is None
     assert observers.welcome_at is None
+
+
+@pytest.mark.asyncio
+async def test_revoking_vision_discards_an_inflight_model_answer(monkeypatch):
+    ws, session = Socket(), server.Session(hosting=True, companion=True, mock=False)
+    await event(ws, session, "activity.start", consent=True)
+    aid = session.activity.activity_id
+    await event(ws, session, "activity.vision.set", enabled=True, consent=True, activity_id=aid)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_answer(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return "这只杯子挺好。", "桌上有杯子。"
+
+    monkeypatch.setattr(server.providers, "answer_visual_question", delayed_answer)
+    monkeypatch.setattr(server, "scene_expressions", lambda frame: ())
+    work = asyncio.create_task(server.answer_from_camera(ws, session, "看看这个？"))
+    try:
+        async with asyncio.timeout(3):
+            await asyncio.sleep(0)
+            cid = ws.events[-1]["capture_id"]
+            jpeg = b"\xff\xd8frame\xff\xd9"
+            await event(ws, session, "camera.snapshot", capture_id=cid, size=len(jpeg))
+            await server.handle_message(ws, session, server.CAMERA_MAGIC + cid.encode() + jpeg)
+            await entered.wait()
+            await event(ws, session, "activity.vision.set", enabled=False, activity_id=aid)
+            release.set()
+            assert "没开启" in await work
+        assert session.scene_description == ""
+        assert "杯子" not in server.model_context(session)
+    finally:
+        release.set()
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
