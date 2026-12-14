@@ -17,8 +17,10 @@ from websockets.sync.client import connect
 from scene_vision import detect_faces
 
 
-INTERVAL = 1.0
+INTERVAL = 0.25
 CAPTURE_TIMEOUT = 22.0
+MAX_TRANSIENT_ERRORS = 3
+TRANSIENT_CAPTURE_ERRORS = {"capture_failed", "upload_failed", "capture_timeout", "busy"}
 TITLE = "破冰小子 · 人脸检测"
 
 
@@ -42,6 +44,7 @@ def preview_connection(ws, commands, updates, closed):
     active = False
     deadline = None
     next_capture = 0.0
+    consecutive_errors = 0
     updates.put(("idle", "等待破冰小子连接 Gateway…"))
     try:
         while not closed.is_set():
@@ -53,18 +56,29 @@ def preview_connection(ws, commands, updates, closed):
                 return
             if command == "start" and selected:
                 active = True
+                consecutive_errors = 0
                 next_capture = time.monotonic()
                 updates.put(("active", "正在采集第一帧…"))
 
             now = time.monotonic()
             if deadline is not None and now >= deadline:
-                updates.put(("idle", "拍摄超时 · 请检查板上的 UVC 模组"))
-                return
+                deadline = None
+                consecutive_errors += 1
+                if consecutive_errors < MAX_TRANSIENT_ERRORS:
+                    updates.put(("active", "重试抓拍中 · capture_timeout"))
+                    next_capture = now + 0.5
+                else:
+                    updates.put(("idle", "拍摄超时 · 请检查板上的 UVC 模组"))
+                    return
             if active and deadline is None and now >= next_capture:
                 send("camera.capture", consent=True)
                 deadline = now + CAPTURE_TIMEOUT
+                now = time.monotonic()
+            recv_timeout = 0.2
+            if active and deadline is None:
+                recv_timeout = max(0.02, min(0.2, next_capture - now))
             try:
-                message = json.loads(ws.recv(timeout=0.2))
+                message = json.loads(ws.recv(timeout=recv_timeout))
             except TimeoutError:
                 continue
 
@@ -99,10 +113,18 @@ def preview_connection(ws, commands, updates, closed):
                     return
                 if payload_event == "camera.capture.error":
                     deadline = None
-                    updates.put(("idle", "相机未返回画面 · " + payload["code"]))
+                    code = payload["code"]
+                    if code in TRANSIENT_CAPTURE_ERRORS:
+                        consecutive_errors += 1
+                        if consecutive_errors < MAX_TRANSIENT_ERRORS:
+                            updates.put(("active", "重试抓拍中 · " + code))
+                            next_capture = time.monotonic() + 0.5
+                            continue
+                    updates.put(("idle", "相机未返回画面 · " + code))
                     return
                 if payload_event == "camera.snapshot.data" and deadline is not None:
                     deadline = None
+                    consecutive_errors = 0
                     try:
                         image, count = annotate(base64.b64decode(payload["jpeg_base64"], validate=True))
                     except (ValueError, OSError, cv2.error) as exc:
@@ -215,7 +237,7 @@ class PreviewWindow:
                 if value is not None:
                     self.status.configure(text=value)
                     self.clear_frame("等待设备画面")
-        self.root.after(60, self.update)
+        self.root.after(30, self.update)
 
     def close(self):
         self.closed.set()
@@ -226,7 +248,11 @@ class PreviewWindow:
 def main():
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--port", type=int, default=8765, help="本机 Gateway 端口")
+    parser.add_argument("--interval", type=float, default=INTERVAL, help="连续预览采集间隔（秒）")
     args = parser.parse_args()
+    globals()["INTERVAL"] = max(0.05, args.interval)
+    from scene_vision import warmup
+    threading.Thread(target=warmup, daemon=True).start()
     root = tk.Tk()
     PreviewWindow(root, args.port)
     root.mainloop()

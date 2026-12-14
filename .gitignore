@@ -19,6 +19,8 @@ flash_dump.bin
 firmware/build/
 firmware/sdkconfig
 firmware/sdkconfig.old
+firmware/spiffs_data/
+firmware/managed_components/
 firmware/managed_components/espressif__esp_websocket_client/examples/target/main/certs/
 gateway/__pycache__/
 gateway/.pytest_cache/

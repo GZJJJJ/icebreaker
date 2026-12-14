@@ -8,7 +8,11 @@
 
 视觉只提供可见线索与可纠正的建议，不推断性别、恋爱关系或内心情绪。恋爱/约会主题由用户主动选择；多人不直接等同于会议。开发版已接入 UVC 快照、本机 YuNet 和可纠正的双人/同桌候选。
 
-当前开发版采用中文状态屏和 Python Gateway，整机仍待现场试用。首版范围为受控原型。
+当前开发版采用中文状态屏，支持**双模运行**：
+1. **独立直连模式（可脱离笔记本）**：5V 供电 + 2.4 GHz Wi-Fi 直连硅基流动（`SenseVoiceSmall` ASR → `Qwen2.5-7B-Instruct` LLM → `CosyVoice2-0.5B` PCM TTS），板端运行主持状态机、SPIFFS 开场白离线缓存、端侧离线人脸计数（`esp-dl` `ESPDET_PICO_416_416_FACE`）及内置网页配网/调试台（`http://<设备IP>/`）。
+2. **PC Gateway 模式（完全保留兼容）**：在设备网页控制台或 `firmware/build.ps1 -GatewayUri` 填入电脑 Gateway 地址即可切回 `gateway/server.py`，继续使用本机 OpenCV YuNet（`gateway/scene_vision.py`、`gateway/models/face_detection_yunet_2023mar.onnx`）与 `vision_module/`。
+
+整机仍待现场试用，首版范围为受控原型。
 
 详细范围、隐私边界和验收标准见 [产品目标文档](docs/PRODUCT_GOALS.md)。
 
@@ -45,8 +49,9 @@
 
 - `firmware/`：ESP-IDF 固件
 - `gateway/`：Python WebSocket Gateway 和 Provider 适配
+- `vision_module/`：PC 端视觉实验与人脸检测模块（保留 YuNet 管线）
 - `archive/local/`：本机历史研究和大文件归档，不进入 Git
-- `tools/`：硬件联调工具
+- `tools/`：硬件联调与开场白离线缓存预生成工具（如 `tools/generate_openers.py`）
 - `gateway/LATENCY.md`：语音链路延迟测量与限制
 - `firmware/README.md`：板级构建、烧录和验收说明
 

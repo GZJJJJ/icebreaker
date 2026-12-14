@@ -1,15 +1,63 @@
 param(
     [switch]$Flash,
-    [string]$Port = "COM4"
+    [string]$Port = "COM4",
+    [switch]$Standalone,
+    [string]$GatewayUri = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+function Set-SdkconfigString {
+    param([string]$Path, [string]$Key, [string]$Value)
+    $raw = if (Test-Path $Path) { Get-Content $Path -Raw } else { "" }
+    $escaped = $Value.Replace('\', '\\').Replace('"', '\"')
+    $line = "${Key}=`"$escaped`""
+    if ($raw -match "(?m)^$([regex]::Escape($Key))=.*$") {
+        $raw = [regex]::Replace($raw, "(?m)^$([regex]::Escape($Key))=.*$", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $line })
+    } else {
+        if ($raw -and -not $raw.EndsWith("`n")) { $raw += "`n" }
+        $raw += "$line`n"
+    }
+    Set-Content -Path $Path -Value $raw -NoNewline
+}
+
+function Read-SiliconFlowKey {
+    if ($env:SILICONFLOW_API_KEY) { return $env:SILICONFLOW_API_KEY.Trim() }
+    $apiFile = Join-Path $PSScriptRoot "..\API.txt"
+    if (-not (Test-Path $apiFile)) { return "" }
+    foreach ($line in Get-Content $apiFile -Encoding UTF8) {
+        if ($line.ToLowerInvariant().Contains("siliconflow")) {
+            foreach ($sep in @([char]0xFF1A, ':')) {
+                $idx = $line.IndexOf($sep)
+                if ($idx -ge 0) { return $line.Substring($idx + 1).Trim() }
+            }
+        }
+    }
+    return ""
+}
+
+function Apply-ModeSdkconfig {
+    param([string]$SdkPath)
+    if ($Standalone) {
+        Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_GATEWAY_URI" -Value ""
+        $apiKey = Read-SiliconFlowKey
+        if ($apiKey) {
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_SILICONFLOW_API_KEY" -Value $apiKey
+        }
+    } elseif ($GatewayUri) {
+        Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_GATEWAY_URI" -Value $GatewayUri
+    }
+}
+
 # Use the currently activated ESP-IDF installation and the project's saved menuconfig.
 if ($env:IDF_PATH -and $env:IDF_PYTHON_ENV_PATH) {
     $idf = Join-Path $env:IDF_PATH 'tools\idf.py'
     $interpreter = Join-Path $env:IDF_PYTHON_ENV_PATH 'Scripts\python.exe'
     Push-Location -LiteralPath $PSScriptRoot
     try {
+        if ($Standalone -or $GatewayUri) {
+            Apply-ModeSdkconfig -SdkPath (Join-Path $PSScriptRoot "sdkconfig")
+        }
         & $interpreter $idf -D IDF_TARGET=esp32s3 -D ICEBREAKER_TEXT_UI_TEST=OFF build
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if ($Flash) {
@@ -60,9 +108,10 @@ if ((Test-Path "build") -and -not (Test-Path "build\CMakeCache.txt")) {
 
 idf.py set-target esp32s3
 
-# Keep local test credentials out of source files. When Wifi2.txt exists in
+# Keep local test credentials out of source files. When Wifi2.txt/Wifi3.txt exists in
 # the project root, apply its hotspot values after set-target regenerates
 # sdkconfig. The values are still embedded in the test firmware image.
+$sdkPath = Join-Path $PSScriptRoot "sdkconfig"
 $wifiFile = Join-Path $PSScriptRoot "..\Wifi3.txt"
 if (-not (Test-Path $wifiFile)) {
     $wifiFile = Join-Path $PSScriptRoot "..\Wifi2.txt"
@@ -71,14 +120,15 @@ if (Test-Path $wifiFile) {
     $wifiLines = Get-Content $wifiFile
     $ssid = ($wifiLines | Where-Object { $_ -match '^SSID:' }) -replace '^SSID:', ''
     $password = ($wifiLines | Where-Object { $_ -match '^password:' }) -replace '^password:', ''
-    $sdkconfig = Get-Content "sdkconfig" -Raw
-    $sdkconfig = $sdkconfig -replace 'CONFIG_ICEBREAKER_WIFI_SSID="[^"]*"', ('CONFIG_ICEBREAKER_WIFI_SSID="' + $ssid + '"')
-    $sdkconfig = $sdkconfig -replace 'CONFIG_ICEBREAKER_WIFI_PASSWORD="[^"]*"', ('CONFIG_ICEBREAKER_WIFI_PASSWORD="' + $password + '"')
-    $sdkconfig = $sdkconfig -replace 'CONFIG_ICEBREAKER_GATEWAY_URI="[^"]*"', 'CONFIG_ICEBREAKER_GATEWAY_URI="ws://192.168.137.1:8765"'
-    Set-Content "sdkconfig" -Value $sdkconfig -NoNewline
-    idf.py reconfigure
+    Set-SdkconfigString -Path $sdkPath -Key "CONFIG_ICEBREAKER_WIFI_SSID" -Value $ssid
+    Set-SdkconfigString -Path $sdkPath -Key "CONFIG_ICEBREAKER_WIFI_PASSWORD" -Value $password
+    if (-not $Standalone -and -not $GatewayUri) {
+        Set-SdkconfigString -Path $sdkPath -Key "CONFIG_ICEBREAKER_GATEWAY_URI" -Value "ws://192.168.137.1:8765"
+    }
 }
-idf.py build
+Apply-ModeSdkconfig -SdkPath $sdkPath
+idf.py -D ICEBREAKER_TEXT_UI_TEST=OFF reconfigure
+idf.py -D ICEBREAKER_TEXT_UI_TEST=OFF build
 
 if ($Flash) {
     idf.py -p $Port flash monitor

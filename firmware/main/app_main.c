@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_eap_client.h"
@@ -23,7 +24,9 @@
 
 #include "board.h"
 #include "audio_player.h"
+#include "device_config.h"
 #include "gateway_client.h"
+#include "standalone_host.h"
 #include "cJSON.h"
 #include "usb_diag.h"
 #include "app_state.h"
@@ -73,6 +76,10 @@ static void display_task(void *arg)
 static void camera_capture_callback(const char *capture_id, const uint8_t *data, size_t length,
                                     unsigned width, unsigned height)
 {
+    if (device_config_is_standalone()) {
+        gateway_client_send_camera_snapshot(capture_id, data, length, width, height);
+        return;
+    }
     if (data == NULL || gateway_client_send_camera_snapshot(capture_id, data, length, width, height) != ESP_OK) {
         char response[160];
         snprintf(response, sizeof(response),
@@ -486,6 +493,7 @@ static void activity_buttons_task(void *arg)
     TickType_t chord_started = 0;
     bool chord = false, chord_sent = false;
     bool key1_long_sent = false;
+    bool key2_long_sent = false;
     while (true) {
         uint8_t buttons = 0;
         if (board_read_activity_buttons(&buttons) == ESP_OK) {
@@ -494,7 +502,7 @@ static void activity_buttons_task(void *arg)
             const bool key2_down = (buttons & (1u << 2)) != 0;
             const bool key1_was_down = (previous & (1u << 1)) != 0;
             const bool key2_was_down = (previous & (1u << 2)) != 0;
-            if (!chord && key1_down && key2_down && !key1_long_sent &&
+            if (!chord && key1_down && key2_down && !key1_long_sent && !key2_long_sent &&
                 gateway_client_activity_state() == ACTIVITY_ACTIVE) {
                 chord = true;
                 chord_sent = false;
@@ -507,7 +515,11 @@ static void activity_buttons_task(void *arg)
                     xQueueSend(s_button_events, &event, 0);
                     chord_sent = true;
                 }
-                if (!key1_down && !key2_down) { chord = false; key1_long_sent = false; }
+                if (!key1_down && !key2_down) {
+                    chord = false;
+                    key1_long_sent = false;
+                    key2_long_sent = false;
+                }
                 previous = buttons;
                 vTaskDelay(pdMS_TO_TICKS(30));
                 continue;
@@ -529,9 +541,18 @@ static void activity_buttons_task(void *arg)
             }
             if (key2_down && !key2_was_down) {
                 key2_started = now;
-            } else if (!key2_down && key2_was_down) {
-                const uint32_t event = now - key2_started >= pdMS_TO_TICKS(800) ? 5 : 3;
+                key2_long_sent = false;
+            } else if (key2_down && !key2_long_sent &&
+                       now - key2_started >= pdMS_TO_TICKS(800)) {
+                const uint32_t event = 5;
                 xQueueSend(s_button_events, &event, 0);
+                key2_long_sent = true;
+            } else if (!key2_down && key2_was_down) {
+                if (!key2_long_sent) {
+                    const uint32_t event = 3;
+                    xQueueSend(s_button_events, &event, 0);
+                }
+                key2_started = 0;
             }
             previous = buttons;
         }
@@ -562,15 +583,15 @@ static esp_err_t button_init(void)
     ESP_LOGW(TAG, "interrupt button disabled; set ICEBREAKER_BUTTON_GPIO after pin confirmation");
 #endif
 
-    xTaskCreate(button_task, "button_task", 3072, NULL, 10, NULL);
+    xTaskCreate(button_task, "button_task", 6144, NULL, 10, NULL);
 #ifndef ICEBREAKER_TEXT_UI_TEST
-    xTaskCreate(capture_task, "capture_task", 4096, NULL, 8, NULL);
+    xTaskCreate(capture_task, "capture_task", 6144, NULL, 8, NULL);
 #else
     (void)capture_task;
     ESP_LOGW(TAG, "TEXT UI TEST: capture task disabled, no microphone reads/uploads");
 #endif
     xTaskCreate(activity_buttons_task, "activity_keys", 3072, NULL, 5, NULL);
-    xTaskCreate(display_task, "display", 4096, NULL, 4, NULL);
+    xTaskCreate(display_task, "display", 5120, NULL, 4, NULL);
     return ESP_OK;
 }
 
@@ -581,14 +602,15 @@ static esp_err_t health_handler(httpd_req_t *request)
 #else
     const char *mode = "normal";
 #endif
-    char response[512];
+    const char *run_mode = device_config_is_standalone() ? "standalone" : "gateway";
+    char response[640];
     snprintf(response, sizeof(response),
-             "{\"ok\":true,\"firmware_mode\":\"%s\",\"elf_sha256_prefix\":\"%.32s\","
+             "{\"ok\":true,\"firmware_mode\":\"%s\",\"run_mode\":\"%s\",\"elf_sha256_prefix\":\"%.32s\","
              "\"mic_reads\":%u,\"selected_theme\":\"%s\",\"state\":\"%s\",\"audio_stopped\":%s,"
              "\"capture_active\":%s,\"capture_requested\":%s,"
              "\"ambient_listening\":%s,\"ambient_segments_sent\":%u,"
              "\"ambient_upload_failures\":%u,\"button_presses\":%u,\"uptime_ms\":%lld}\n",
-             mode, esp_app_get_elf_sha256_str(), board_mic_reads(), THEMES[s_selected_theme],
+             mode, run_mode, esp_app_get_elf_sha256_str(), board_mic_reads(), THEMES[s_selected_theme],
              state_name(s_state), s_audio_stopped ? "true" : "false",
              s_capture_active ? "true" : "false", s_capture_requested ? "true" : "false",
              s_ambient_listening ? "true" : "false", gateway_client_ambient_sent(),
@@ -723,6 +745,199 @@ static esp_err_t play_handler(httpd_req_t *request)
     return httpd_resp_sendstr(request, "{\"ok\":true,\"queued\":true,\"sample_rate\":24000,\"channels\":1}\n");
 }
 
+static void delayed_restart_cb(void *arg)
+{
+    (void)arg;
+    esp_restart();
+}
+
+static esp_err_t vision_test_handler(httpd_req_t *request)
+{
+    if (!device_config_is_standalone()) {
+        httpd_resp_set_type(request, "application/json");
+        httpd_resp_set_status(request, "400 Bad Request");
+        return httpd_resp_sendstr(request, "{\"ok\":false,\"last_error\":\"standalone_only\"}\n");
+    }
+    if (request->content_len <= 0 || request->content_len >= 256) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid request");
+    }
+    char body[256];
+    size_t received = 0;
+    while (received < (size_t)request->content_len) {
+        const int count = httpd_req_recv(request, body + received, request->content_len - received);
+        if (count <= 0) {
+            return ESP_FAIL;
+        }
+        received += (size_t)count;
+    }
+    body[received] = '\0';
+    cJSON *root = cJSON_Parse(body);
+    const bool consent = root != NULL && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "consent"));
+    cJSON_Delete(root);
+    if (!consent) {
+        httpd_resp_set_type(request, "application/json");
+        httpd_resp_set_status(request, "403 Forbidden");
+        return httpd_resp_sendstr(request, "{\"ok\":false,\"last_error\":\"consent_required\"}\n");
+    }
+
+    char *out = malloc(1024);
+    if (out == NULL) {
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+    }
+    out[0] = '\0';
+    const esp_err_t err = standalone_host_vision_test(out, 1024);
+    httpd_resp_set_type(request, "application/json");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    if (err == ESP_ERR_INVALID_STATE && out[0] == '\0') {
+        free(out);
+        httpd_resp_set_status(request, "409 Conflict");
+        return httpd_resp_sendstr(request, "{\"ok\":false,\"last_error\":\"busy_or_active\"}\n");
+    }
+    if (out[0] == '\0') {
+        snprintf(out, 1024, "{\"ok\":false,\"last_error\":\"capture_failed\"}\n");
+    }
+    esp_err_t res = httpd_resp_sendstr(request, out);
+    free(out);
+    return res;
+}
+
+static esp_err_t vision_preview_handler(httpd_req_t *request)
+{
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!standalone_host_vision_copy_preview(&buf, &len)) {
+        return httpd_resp_send_err(request, HTTPD_404_NOT_FOUND, "No preview");
+    }
+    httpd_resp_set_type(request, "image/jpeg");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    const esp_err_t res = httpd_resp_send(request, (const char *)buf, (ssize_t)len);
+    free(buf);
+    return res;
+}
+
+static esp_err_t vision_clear_handler(httpd_req_t *request)
+{
+    standalone_host_vision_clear_preview();
+    httpd_resp_set_type(request, "application/json");
+    return httpd_resp_sendstr(request, "{\"ok\":true}\n");
+}
+
+static esp_err_t index_handler(httpd_req_t *request)
+{
+    static const char HTML[] =
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>破冰小子设备配置</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:20px auto;padding:0 12px;color:#222}"
+        "pre{background:#f4f4f6;padding:10px;border-radius:6px;overflow:auto;font-size:12px}"
+        ".card{border:1px solid #ddd;border-radius:8px;padding:12px;margin:14px 0}"
+        "label{display:block;margin-top:10px;font-size:14px}input{width:100%;padding:8px;box-sizing:border-box;margin-top:4px}"
+        "button{margin-top:10px;margin-right:8px;padding:8px 14px;cursor:pointer}"
+        "canvas{display:block;margin-top:10px;background:#111a24;border-radius:6px;max-width:100%}</style></head><body>"
+        "<h2>破冰小子 · 设备状态与配网</h2>"
+        "<div class='card'><h3>端侧摄像头与人脸识别调试</h3>"
+        "<div id='vs' style='font-size:13px;color:#444'>加载中...</div>"
+        "<button type='button' id='vt'>在场同意后拍一张查看</button>"
+        "<button type='button' id='vcl'>清除预览</button>"
+        "<span id='vmsg' style='font-size:13px'></span>"
+        "<canvas id='vc' width='320' height='240'></canvas></div>"
+        "<pre id='st'>加载中...</pre>"
+        "<form id='f'>"
+        "<label>Wi-Fi SSID<input name='wifi_ssid' id='wifi_ssid'></label>"
+        "<label>Wi-Fi 密码（留空保持不变）<input name='wifi_pass' type='password'></label>"
+        "<label>SiliconFlow API Key（留空保持不变）<input name='api_key' type='password'></label>"
+        "<label>Gateway URI（留空=独立直连模式）<input name='gateway_uri' id='gateway_uri' placeholder='ws://192.168.137.1:8765'></label>"
+        "<button type='submit'>保存并重启</button> <span id='msg'></span>"
+        "</form><script>"
+        "const cv=document.getElementById('vc'),cx=cv.getContext('2d');"
+        "function drawEmpty(t){cx.fillStyle='#111a24';cx.fillRect(0,0,320,240);cx.fillStyle='#a4bfd0';cx.font='14px sans-serif';cx.fillText(t||'待机中（仅同意后拍摄，不落盘）',18,125);}"
+        "drawEmpty();"
+        "let busy=false;"
+        "async function load(){if(busy)return;busy=true;try{"
+        "const h=await fetch('/health').then(r=>r.json());"
+        "const s=await fetch('/api/stats').then(r=>r.json());"
+        "const a=await fetch('/api/activity').then(r=>r.json());"
+        "const c=await fetch('/api/config').then(r=>r.json());"
+        "document.getElementById('st').textContent=JSON.stringify({health:h,stats:s,activity:a,config:c},null,2);"
+        "const v=s.vision||{};"
+        "document.getElementById('vs').textContent=`成功 ${v.runs||0} 次 · 失败 ${v.errors||0} 次 · 最近人脸 ${v.last_faces==null?-1:v.last_faces} · 解码 ${v.decode_ms||0}ms + 推理 ${v.detect_ms||0}ms`+(v.last_error?` · 错误: ${v.last_error}`:'');"
+        "if(!document.getElementById('wifi_ssid').value)document.getElementById('wifi_ssid').value=c.wifi_ssid||'';"
+        "if(!document.getElementById('gateway_uri').dataset.init){document.getElementById('gateway_uri').value=c.gateway_uri||'';document.getElementById('gateway_uri').dataset.init='1';}"
+        "}catch(e){}finally{busy=false;}}"
+        "document.getElementById('vt').onclick=async()=>{const m=document.getElementById('vmsg');m.textContent='采集中...';"
+        "try{const r=await fetch('/api/vision_test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consent:true})}).then(x=>x.json());"
+        "if(!r.ok){m.textContent='失败: '+(r.last_error||'error');drawEmpty('失败: '+(r.last_error||'error'));load();return;}"
+        "m.textContent=`见到 ${r.faces} 张人脸 (${r.decode_ms}+${r.detect_ms}ms, ${r.jpeg_bytes}B)`;"
+        "const im=new Image();im.onload=()=>{cx.clearRect(0,0,320,240);cx.drawImage(im,0,0,320,240);cx.strokeStyle='#39e58c';cx.lineWidth=2;cx.fillStyle='#39e58c';cx.font='12px monospace';"
+        "for(const b of (r.boxes||[])){const[x1,y1,x2,y2,sc]=b;cx.strokeRect(x1,y1,x2-x1,y2-y1);cx.fillText((sc||0).toFixed(2),x1,Math.max(12,y1-4));}};"
+        "im.src='/api/vision_preview.jpg?t='+Date.now();load();}catch(e){m.textContent='请求失败';}};"
+        "document.getElementById('vcl').onclick=async()=>{await fetch('/api/vision_clear',{method:'POST'});drawEmpty('已清除预览');document.getElementById('vmsg').textContent='已清除';};"
+        "document.getElementById('f').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);"
+        "const body={wifi_ssid:fd.get('wifi_ssid'),gateway_uri:fd.get('gateway_uri'),reboot:true};"
+        "if(fd.get('wifi_pass'))body.wifi_pass=fd.get('wifi_pass');"
+        "if(fd.get('api_key'))body.api_key=fd.get('api_key');"
+        "const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
+        "document.getElementById('msg').textContent=r.ok?'已保存，设备重启中...':'保存失败';};"
+        "load();setInterval(load,3000);</script></body></html>";
+    httpd_resp_set_type(request, "text/html; charset=utf-8");
+    return httpd_resp_send(request, HTML, sizeof(HTML) - 1);
+}
+
+static esp_err_t config_handler(httpd_req_t *request)
+{
+    httpd_resp_set_type(request, "application/json");
+    if (request->method == HTTP_GET) {
+        char *buf = malloc(1024);
+        if (buf == NULL) {
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        }
+        const int len = device_config_format_json(buf, 1024);
+        if (len <= 0) {
+            free(buf);
+            return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Format error");
+        }
+        esp_err_t res = httpd_resp_send(request, buf, len);
+        free(buf);
+        return res;
+    }
+    if (request->content_len <= 0 || request->content_len >= 512) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid config request");
+    }
+    char *body = malloc(512);
+    if (body == NULL) {
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+    }
+    size_t received = 0;
+    while (received < (size_t)request->content_len) {
+        const int count = httpd_req_recv(request, body + received, request->content_len - received);
+        if (count <= 0) {
+            free(body);
+            return ESP_FAIL;
+        }
+        received += (size_t)count;
+    }
+    body[received] = '\0';
+
+    bool reboot = false;
+    esp_err_t upd = device_config_update_json(body, &reboot);
+    free(body);
+    if (upd != ESP_OK) {
+        return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid config fields");
+    }
+    esp_err_t send_err = httpd_resp_sendstr(
+        request, reboot ? "{\"ok\":true,\"rebooting\":true}\n" : "{\"ok\":true,\"rebooting\":false}\n");
+    if (reboot) {
+        esp_timer_handle_t t = NULL;
+        const esp_timer_create_args_t args = {.callback = delayed_restart_cb, .name = "cfg_reboot"};
+        if (esp_timer_create(&args, &t) == ESP_OK) {
+            esp_timer_start_once(t, 300000);
+        } else {
+            esp_restart();
+        }
+    }
+    return send_err;
+}
+
 static esp_err_t http_server_start(void)
 {
     if (s_http_server != NULL) {
@@ -731,9 +946,27 @@ static esp_err_t http_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = CONFIG_ICEBREAKER_HTTP_PORT;
+    config.max_uri_handlers = 16;
+    config.stack_size = 8192;
+    config.lru_purge_enable = true;
 
     ESP_RETURN_ON_ERROR(httpd_start(&s_http_server, &config), TAG, "start HTTP server failed");
 
+    const httpd_uri_t index_uri = {
+        .uri = "/",
+        .method = HTTP_GET,
+        .handler = index_handler,
+    };
+    const httpd_uri_t config_get_uri = {
+        .uri = "/api/config",
+        .method = HTTP_GET,
+        .handler = config_handler,
+    };
+    const httpd_uri_t config_post_uri = {
+        .uri = "/api/config",
+        .method = HTTP_POST,
+        .handler = config_handler,
+    };
     const httpd_uri_t health_uri = {
         .uri = "/health",
         .method = HTTP_GET,
@@ -764,6 +997,9 @@ static esp_err_t http_server_start(void)
         .method = HTTP_POST,
         .handler = play_handler,
     };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &index_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &config_get_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &config_post_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &health_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &interrupt_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &button_uri));
@@ -772,8 +1008,14 @@ static esp_err_t http_server_start(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &play_uri));
     const httpd_uri_t activity_get_uri = {.uri = "/api/activity", .method = HTTP_GET, .handler = activity_handler};
     const httpd_uri_t activity_post_uri = {.uri = "/api/activity", .method = HTTP_POST, .handler = activity_handler};
+    const httpd_uri_t vision_test_uri = {.uri = "/api/vision_test", .method = HTTP_POST, .handler = vision_test_handler};
+    const httpd_uri_t vision_preview_uri = {.uri = "/api/vision_preview.jpg", .method = HTTP_GET, .handler = vision_preview_handler};
+    const httpd_uri_t vision_clear_uri = {.uri = "/api/vision_clear", .method = HTTP_POST, .handler = vision_clear_handler};
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &activity_get_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &activity_post_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &vision_test_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &vision_preview_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &vision_clear_uri));
     ESP_LOGI(TAG, "HTTP server listening on port %d", CONFIG_ICEBREAKER_HTTP_PORT);
     return ESP_OK;
 }
@@ -810,8 +1052,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 static esp_err_t wifi_init(void)
 {
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] == '\0') {
-        ESP_LOGW(TAG, "Wi-Fi is not configured; set ICEBREAKER_WIFI_SSID with menuconfig");
+    const device_config_t *cfg = device_config_get();
+    if (cfg->wifi_ssid[0] == '\0') {
+        ESP_LOGW(TAG, "Wi-Fi is not configured; set ICEBREAKER_WIFI_SSID or NVS config");
         return ESP_OK;
     }
 
@@ -830,9 +1073,9 @@ static esp_err_t wifi_init(void)
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
     wifi_config_t wifi_config = { 0 };
-    strlcpy((char *)wifi_config.sta.ssid, CONFIG_ICEBREAKER_WIFI_SSID,
+    strlcpy((char *)wifi_config.sta.ssid, cfg->wifi_ssid,
             sizeof(wifi_config.sta.ssid));
-    strlcpy((char *)wifi_config.sta.password, CONFIG_ICEBREAKER_WIFI_PASSWORD,
+    strlcpy((char *)wifi_config.sta.password, cfg->wifi_pass,
             sizeof(wifi_config.sta.password));
     wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
 
@@ -841,8 +1084,8 @@ static esp_err_t wifi_init(void)
         (const unsigned char *)CONFIG_ICEBREAKER_WIFI_USERNAME,
         strlen(CONFIG_ICEBREAKER_WIFI_USERNAME)));
     ESP_ERROR_CHECK(esp_eap_client_set_password(
-        (const unsigned char *)CONFIG_ICEBREAKER_WIFI_PASSWORD,
-        strlen(CONFIG_ICEBREAKER_WIFI_PASSWORD)));
+        (const unsigned char *)cfg->wifi_pass,
+        strlen(cfg->wifi_pass)));
     if (CONFIG_ICEBREAKER_WIFI_IDENTITY[0] != '\0') {
         ESP_ERROR_CHECK(esp_eap_client_set_identity(
             (const unsigned char *)CONFIG_ICEBREAKER_WIFI_IDENTITY,
@@ -854,6 +1097,7 @@ static esp_err_t wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     set_state(APP_STATE_WIFI_CONNECTING);
     return ESP_OK;
 }
@@ -866,6 +1110,7 @@ void app_main(void)
         nvs_result = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_result);
+    ESP_ERROR_CHECK(device_config_init());
 
     ESP_ERROR_CHECK(board_init());
     ESP_ERROR_CHECK(usb_diag_start(camera_capture_callback));
@@ -873,12 +1118,13 @@ void app_main(void)
     ESP_ERROR_CHECK(audio_player_init(player_event));
     ESP_ERROR_CHECK(button_init());
 
+    const device_config_t *cfg = device_config_get();
     set_state(APP_STATE_BOOT);
     ESP_ERROR_CHECK(wifi_init());
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] == '\0') {
+    if (cfg->wifi_ssid[0] == '\0') {
         set_state(APP_STATE_IDLE);
     }
-    if (CONFIG_ICEBREAKER_WIFI_SSID[0] != '\0') {
+    if (cfg->wifi_ssid[0] != '\0' || device_config_is_standalone()) {
         ESP_ERROR_CHECK(gateway_client_start(gateway_event));
     }
 

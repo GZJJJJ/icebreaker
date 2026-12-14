@@ -48,7 +48,29 @@ config ICEBREAKER_GATEWAY_URI
     string "Gateway WebSocket URI"
     default ""
     help
-        For LAN testing use ws://<computer-ip>:8765. The computer and ESP32
-        must be on the same network; do not expose the development Gateway publicly.
+        For LAN testing use ws://<computer-ip>:8765. Leave empty to run in
+        standalone direct-cloud mode. Do not expose the development Gateway publicly.
+
+config ICEBREAKER_SILICONFLOW_API_KEY
+    string "SiliconFlow API Key"
+    default ""
+    help
+        Local-only SiliconFlow API key for standalone mode; never commit.
+
+config ICEBREAKER_ASR_MODEL
+    string "SiliconFlow ASR model"
+    default "FunAudioLLM/SenseVoiceSmall"
+
+config ICEBREAKER_LLM_MODEL
+    string "SiliconFlow LLM model"
+    default "Qwen/Qwen2.5-7B-Instruct"
+
+config ICEBREAKER_TTS_MODEL
+    string "SiliconFlow TTS model"
+    default "FunAudioLLM/CosyVoice2-0.5B"
+
+config ICEBREAKER_TTS_VOICE
+    string "SiliconFlow TTS voice"
+    default "FunAudioLLM/CosyVoice2-0.5B:anna"
 
 endmenu

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from websockets.exceptions import ConnectionClosed
 from providers import SiliconFlowAsrProvider, SiliconFlowLlmProvider, synthesize_with_fallback
 from activity import Activity, THEMES
 from debug_panel import CAMERA_MAGIC, DebugHub, process_request
-from scene_vision import visible_faces
+from scene_vision import visible_faces, warmup as warmup_vision
 
 LOG = logging.getLogger("icebreaker.gateway")
 REPLY_TIMEOUT_SECONDS = 120
@@ -223,7 +224,7 @@ async def accept_ambient(ws: ServerConnection, session: Session, packet: bytes) 
 async def generate_hint(session: Session) -> str:
     prompt = (
         "请结合下面这桌咖啡馆活动的主题和最近对话，写1个适合所有人自愿回答的中文话题。"
-        "只输出话题本身，最多28个汉字；不要提到安静、尴尬、监测或摄像头，"
+        "用日常口语问一个好接的小问题，只输出话题本身，最多28个汉字。不要提到安静、尴尬、监测或摄像头，"
         "不询问隐私，不点名，不预设性别、关系或情绪，不用表情。"
     )
     activity = session.activity
@@ -471,7 +472,7 @@ async def handle_message(ws: ServerConnection, session: Session, message: str | 
         capture_id = request.get("capture_id")
         active = session.activity.state == "active"
         allowed = session.activity.vision_enabled and request.get("activity_id") == session.activity.activity_id
-        minimum_interval = 60 if active else 20
+        minimum_interval = 60 if active else 5
         if (not session.hosting or session.activity.state == "paused" or (active and not allowed) or
                 request.get("consent") is not True or not isinstance(capture_id, str) or
                 not re.fullmatch("[0-9a-f]{32}", capture_id) or
@@ -726,6 +727,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    threading.Thread(target=warmup_vision, daemon=True).start()
     asyncio.run(run(args.host or "127.0.0.1", args.port))
 
 

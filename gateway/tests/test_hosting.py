@@ -136,9 +136,13 @@ def test_earlier_table_context_and_ambiguous_address():
 
 def test_bundled_yunet_decodes_only_camera_sized_jpeg():
     from PIL import Image
+    import scene_vision
+    scene_vision.warmup()
+    d1 = scene_vision._get_detector()
     image = io.BytesIO()
     Image.new("RGB", (320, 240)).save(image, "JPEG")
     assert visible_faces(image.getvalue()) == 0
+    assert scene_vision._get_detector() is d1
     image = io.BytesIO()
     Image.new("RGB", (640, 480)).save(image, "JPEG")
     with pytest.raises(ValueError, match="unexpected_snapshot_format"):

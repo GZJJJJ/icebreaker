@@ -15,8 +15,12 @@
 #include "freertos/semphr.h"
 #include "audio_player.h"
 #include "board.h"
+#include "device_config.h"
 #include "usb_diag.h"
 #include "hint_state.h"
+#include "standalone_host.h"
+
+static bool s_standalone_mode;
 
 static const char *TAG = "gateway";
 static esp_websocket_client_handle_t s_client;
@@ -90,6 +94,7 @@ static volatile uint32_t s_play_failures;
 
 int gateway_client_stats(char *buffer, size_t size)
 {
+    if (s_standalone_mode) return standalone_host_stats(buffer, size);
     uint16_t outputs = 0;
     const int xio_output = board_get_audio_outputs(&outputs) == ESP_OK ? outputs : -1;
     xSemaphoreTake(s_gate, portMAX_DELAY);
@@ -182,6 +187,7 @@ static void cancel_locked(void)
 
 void gateway_client_cancel(void)
 {
+    if (s_standalone_mode) { standalone_host_cancel(); return; }
     if (s_gate == NULL) {
         audio_player_stop();
         return;
@@ -193,6 +199,7 @@ void gateway_client_cancel(void)
 
 void gateway_client_playback_started(void)
 {
+    if (s_standalone_mode) { standalone_host_playback_started(); return; }
     // Called while the player holds its own gate; never acquire the Gateway gate here.
     const unsigned started = atomic_exchange(&s_reply_started_ms, 0);
     s_playback_wait_ms = started == 0 ? 0 : (unsigned)(esp_timer_get_time() / 1000) - started;
@@ -377,7 +384,7 @@ static void handle_json(cJSON *root)
         const cJSON *consent = cJSON_GetObjectItemCaseSensitive(root, "consent");
         if (!cJSON_IsTrue(consent) || !cJSON_IsString(id)) return;
         if (s_activity_state != ACTIVITY_PAUSED && !(s_activity_state == ACTIVITY_ACTIVE && s_capture_blocked) && !s_activity_pending &&
-            usb_diag_request_capture(id->valuestring) == ESP_OK) {
+            usb_diag_request_capture_ex(id->valuestring, 3000) == ESP_OK) {
             char response[128];
             snprintf(response, sizeof(response), "{\"event\":\"camera.capture.started\",\"capture_id\":\"%.32s\"}", id->valuestring);
             gateway_client_send_event(response);
@@ -623,22 +630,28 @@ static void upload_task(void *arg)
     }
 }
 
-unsigned gateway_client_ambient_sent(void) { return s_windows_sent; }
-unsigned gateway_client_upload_failures(void) { return s_upload_failures; }
+unsigned gateway_client_ambient_sent(void) { return s_standalone_mode ? standalone_host_ambient_sent() : s_windows_sent; }
+unsigned gateway_client_upload_failures(void) { return s_standalone_mode ? standalone_host_upload_failures() : s_upload_failures; }
 
 esp_err_t gateway_client_start(void (*callback)(gateway_event_t event))
 {
+    s_standalone_mode = device_config_is_standalone();
+    if (s_standalone_mode) {
+        return standalone_host_start(callback);
+    }
     s_callback = callback;
     s_gate = xSemaphoreCreateMutex();
     if (s_gate == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    if (CONFIG_ICEBREAKER_GATEWAY_URI[0] == '\0') {
+    device_config_t cfg;
+    device_config_copy(&cfg);
+    if (cfg.gateway_uri[0] == '\0') {
         ESP_LOGW(TAG, "Gateway URI is empty; WebSocket client disabled");
         return ESP_OK;
     }
     esp_websocket_client_config_t config = {
-        .uri = CONFIG_ICEBREAKER_GATEWAY_URI,
+        .uri = cfg.gateway_uri,
         .reconnect_timeout_ms = 5000,
         .network_timeout_ms = 10000,
         .buffer_size = 8192,
@@ -660,6 +673,7 @@ esp_err_t gateway_client_start(void (*callback)(gateway_event_t event))
 
 esp_err_t gateway_client_begin_turn(void)
 {
+    if (s_standalone_mode) return standalone_host_begin_turn();
     if (!s_connected || audio_player_busy() || s_activity_pending || s_capture_blocked ||
         s_activity_state == ACTIVITY_PAUSED || s_activity_state == ACTIVITY_ENDED) {
         return ESP_ERR_INVALID_STATE;
@@ -692,11 +706,12 @@ esp_err_t gateway_client_begin_turn(void)
     return result;
 }
 
-activity_state_t gateway_client_activity_state(void) { return s_activity_state; }
-bool gateway_client_activity_pending(void) { return s_activity_pending; }
-const char *gateway_client_activity_theme(void) { return THEMES[s_activity_theme]; }
+activity_state_t gateway_client_activity_state(void) { return s_standalone_mode ? standalone_host_activity_state() : s_activity_state; }
+bool gateway_client_activity_pending(void) { return s_standalone_mode ? standalone_host_activity_pending() : s_activity_pending; }
+const char *gateway_client_activity_theme(void) { return s_standalone_mode ? standalone_host_activity_theme() : THEMES[s_activity_theme]; }
 bool gateway_client_hint_ready(void)
 {
+    if (s_standalone_mode) return standalone_host_hint_ready();
     if (s_gate == NULL) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
     const bool ready = hint_state_ready(&s_hint);
@@ -706,6 +721,7 @@ bool gateway_client_hint_ready(void)
 
 bool gateway_client_copy_card(uint16_t text[81])
 {
+    if (s_standalone_mode) return standalone_host_copy_card(text);
     text[0] = 0;
     if (s_gate == NULL) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
@@ -715,15 +731,17 @@ bool gateway_client_copy_card(uint16_t text[81])
     return has_hint;
 }
 
-const char *gateway_client_selected_scene(void) { return SCENES[s_selected_scene]; }
+const char *gateway_client_selected_scene(void) { return s_standalone_mode ? standalone_host_selected_scene() : SCENES[s_selected_scene]; }
 const char *gateway_client_scene_note(void)
 {
+    if (s_standalone_mode) return standalone_host_scene_note();
     static const char *const modes[] = {"同桌", "双人", "会议", "约会"};
     return modes[s_selected_scene];
 }
 
 void gateway_client_cycle_scene(void)
 {
+    if (s_standalone_mode) { standalone_host_cycle_scene(); return; }
     if (!s_gate) return;
     xSemaphoreTake(s_gate, portMAX_DELAY);
     s_selected_scene = (s_selected_scene + 1) % 4;
@@ -735,10 +753,11 @@ void gateway_client_cycle_scene(void)
 
 void gateway_client_request_scene(void)
 {
+    if (s_standalone_mode) { standalone_host_request_scene(); return; }
     if (!s_connected || !s_gate || !s_supports_hosting) { s_scene_status = 3; return; }
     xSemaphoreTake(s_gate, portMAX_DELAY);
     bool active = s_activity_state == ACTIVITY_ACTIVE;
-    int64_t interval = active ? 60000000LL : 20000000LL;
+    int64_t interval = active ? 60000000LL : 5000000LL;
     if (!s_activity_pending && s_activity_state != ACTIVITY_PAUSED &&
         (!active || (s_vision_enabled && !s_capture_blocked)) &&
         (!s_scene_requested_at || esp_timer_get_time() - s_scene_requested_at >= interval)) {
@@ -756,12 +775,14 @@ void gateway_client_request_scene(void)
 
 const char *gateway_client_scene_feedback(void)
 {
+    if (s_standalone_mode) return standalone_host_scene_feedback();
     static const char *const notes[] = {"长K1选模式", "识别中", "建议·可改", "请手动选"};
     return notes[s_scene_status];
 }
 
 bool gateway_client_cancel_scene(void)
 {
+    if (s_standalone_mode) return standalone_host_cancel_scene();
     if (!s_gate) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
     bool pending = s_scene_status == 1 && s_scene_request[0] && s_activity_state != ACTIVITY_ACTIVE;
@@ -779,17 +800,19 @@ bool gateway_client_cancel_scene(void)
 
 void gateway_client_hint_dismiss(void)
 {
+    if (s_standalone_mode) { standalone_host_hint_dismiss(); return; }
     if (s_gate == NULL) return;
     xSemaphoreTake(s_gate, portMAX_DELAY);
     hint_state_clear(&s_hint);
     xSemaphoreGive(s_gate);
     notify(GATEWAY_DISPLAY_CHANGED);
 }
-bool gateway_client_hints_enabled(void) { return s_hints_enabled; }
-bool gateway_client_host_turn(void) { return s_host_turn; }
-bool gateway_client_vision_enabled(void) { return s_vision_enabled; }
+bool gateway_client_hints_enabled(void) { return s_standalone_mode ? standalone_host_hints_enabled() : s_hints_enabled; }
+bool gateway_client_host_turn(void) { return s_standalone_mode ? standalone_host_host_turn() : s_host_turn; }
+bool gateway_client_vision_enabled(void) { return s_standalone_mode ? standalone_host_vision_enabled() : s_vision_enabled; }
 void gateway_client_block_capture(void)
 {
+    if (s_standalone_mode) { standalone_host_block_capture(); return; }
     s_capture_blocked = true;
     s_join_or_resume = false;
     s_vision_enabled = false;
@@ -798,6 +821,7 @@ void gateway_client_block_capture(void)
 
 esp_err_t gateway_client_set_vision(bool enabled)
 {
+    if (s_standalone_mode) return standalone_host_set_vision(enabled);
     char id[33];
     s_vision_requested = enabled;
     if (!enabled) {
@@ -813,10 +837,11 @@ esp_err_t gateway_client_set_vision(bool enabled)
     if (result != ESP_OK) s_activity_pending = false;
     return result;
 }
-bool gateway_client_periodic_asr(void) { return s_supports_hosting; }
+bool gateway_client_periodic_asr(void) { return s_standalone_mode ? standalone_host_periodic_asr() : s_supports_hosting; }
 
 bool gateway_client_activity_capture_id(char id[33])
 {
+    if (s_standalone_mode) return standalone_host_activity_capture_id(id);
     if (s_gate == NULL) return false;
     xSemaphoreTake(s_gate, portMAX_DELAY);
     const bool active = s_connected && !s_capture_blocked && s_activity_state == ACTIVITY_ACTIVE &&
@@ -828,6 +853,7 @@ bool gateway_client_activity_capture_id(char id[33])
 
 esp_err_t gateway_client_ambient_speech(const char *activity_id)
 {
+    if (s_standalone_mode) return standalone_host_ambient_speech(activity_id);
     gateway_client_hint_dismiss();
     xSemaphoreTake(s_gate, portMAX_DELAY);
     bool interrupted = s_host_turn;
@@ -847,6 +873,7 @@ esp_err_t gateway_client_ambient_speech(const char *activity_id)
 esp_err_t gateway_client_send_ambient(const char *activity_id, const void *data, size_t length,
                                       bool partial, bool cut)
 {
+    if (s_standalone_mode) return standalone_host_send_ambient(activity_id, data, length, partial, cut);
     if (!s_supports_hosting) {
         if (partial) return ESP_ERR_NOT_SUPPORTED;
         cut = false;
@@ -884,6 +911,7 @@ esp_err_t gateway_client_send_ambient(const char *activity_id, const void *data,
 
 esp_err_t gateway_client_hint_request(uint32_t silence_ms)
 {
+    if (s_standalone_mode) return standalone_host_hint_request(silence_ms);
     xSemaphoreTake(s_gate, portMAX_DELAY);
     if (!s_connected || s_activity_state != ACTIVITY_ACTIVE || !s_hints_enabled || s_activity_pending ||
         s_hint.pending || hint_state_ready(&s_hint) || audio_player_busy()) {
@@ -902,6 +930,7 @@ esp_err_t gateway_client_hint_request(uint32_t silence_ms)
 
 int gateway_client_activity_stats(char *buffer, size_t size)
 {
+    if (s_standalone_mode) return standalone_host_activity_stats(buffer, size);
     const char *states[] = {"none", "active", "paused", "ended"};
     xSemaphoreTake(s_gate, portMAX_DELAY);
     const int length = snprintf(buffer, size,
@@ -918,6 +947,7 @@ int gateway_client_activity_stats(char *buffer, size_t size)
 esp_err_t gateway_client_activity(const char *action, const char *scene, const char *theme,
                                   bool hints_enabled)
 {
+    if (s_standalone_mode) return standalone_host_activity(action, scene, theme, hints_enabled);
     if (!s_connected || action == NULL) return ESP_ERR_INVALID_STATE;
     if (s_activity_pending && strcmp(action, "pause") && strcmp(action, "end")) return ESP_ERR_INVALID_STATE;
     char request[224];
@@ -964,6 +994,7 @@ esp_err_t gateway_client_activity(const char *action, const char *scene, const c
 
 esp_err_t gateway_client_end_audio(void)
 {
+    if (s_standalone_mode) return standalone_host_end_audio();
     if (!atomic_exchange(&s_upload_enabled, false)) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -988,6 +1019,9 @@ esp_err_t gateway_client_send_event(const char *event_json)
 esp_err_t gateway_client_send_camera_snapshot(const char *capture_id, const uint8_t *data, size_t length,
                                               unsigned width, unsigned height)
 {
+    if (s_standalone_mode) {
+        return standalone_host_on_camera_snapshot(capture_id, data, length, width, height);
+    }
     if (!s_connected || data == NULL || length == 0 || length > 128 * 1024 ||
         capture_id == NULL || strlen(capture_id) != 32) {
         return ESP_ERR_INVALID_STATE;
@@ -1012,6 +1046,7 @@ esp_err_t gateway_client_send_camera_snapshot(const char *capture_id, const uint
 
 esp_err_t gateway_client_send_audio(const void *data, size_t length)
 {
+    if (s_standalone_mode) return standalone_host_send_audio(data, length);
     if (!s_connected || !s_upload_enabled || data == NULL || length == 0) {
         return ESP_ERR_INVALID_STATE;
     }
