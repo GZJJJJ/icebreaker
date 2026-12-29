@@ -1112,8 +1112,11 @@ void app_main(void)
     ESP_ERROR_CHECK(nvs_result);
     ESP_ERROR_CHECK(device_config_init());
 
-    ESP_ERROR_CHECK(board_init());
+    // Let a plugged-in USB UVC camera finish enumeration before LCD backlight and Wi-Fi RF start.
     ESP_ERROR_CHECK(usb_diag_start(camera_capture_callback));
+    vTaskDelay(pdMS_TO_TICKS(1800));
+
+    ESP_ERROR_CHECK(board_init());
     board_display_status("boot", THEMES[s_selected_theme], s_hint_consent);
     ESP_ERROR_CHECK(audio_player_init(player_event));
     ESP_ERROR_CHECK(button_init());

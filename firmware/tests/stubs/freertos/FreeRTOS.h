@@ -25,3 +25,10 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t gate);
 void vSemaphoreDelete(SemaphoreHandle_t gate);
 BaseType_t xTaskCreate(void (*task)(void *), const char *name, unsigned stack,
                        void *arg, unsigned priority, void *handle);
+static inline BaseType_t xTaskCreatePinnedToCore(void (*task)(void *), const char *name,
+                                                 unsigned stack, void *arg, unsigned priority,
+                                                 void *handle, int core_id)
+{
+    (void)core_id;
+    return xTaskCreate(task, name, stack, arg, priority, handle);
+}

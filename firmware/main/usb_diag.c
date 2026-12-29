@@ -152,12 +152,29 @@ static void release_idle_buffer_if_closed(uvc_host_stream_hdl_t stream)
 
 static void close_uvc_stream(uvc_host_stream_hdl_t *stream)
 {
-    if (stream != NULL && *stream != NULL) {
-        atomic_store(&s_capture_armed, false);
-        uvc_host_stream_stop(*stream);
-        uvc_host_stream_close(*stream);
-        *stream = NULL;
+    if (stream == NULL || *stream == NULL) {
+        return;
     }
+    atomic_store(&s_capture_armed, false);
+    uvc_host_stream_stop(*stream);
+    esp_err_t close_res = uvc_host_stream_close(*stream);
+    for (int attempt = 0; attempt < 3 && close_res != ESP_OK; ++attempt) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        close_res = uvc_host_stream_close(*stream);
+        if (close_res != ESP_OK && attempt == 0) {
+            // Drain any frame buffer left in-flight when streaming flipped false across callbacks.
+            uvc_host_stream_start(*stream);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            uvc_host_stream_stop(*stream);
+            close_res = uvc_host_stream_close(*stream);
+        }
+    }
+    if (close_res != ESP_OK) {
+        ESP_LOGW(TAG, "UVC stream close failed (%s); keeping handle for retry",
+                 esp_err_to_name(close_res));
+        return;
+    }
+    *stream = NULL;
 }
 
 static void snapshot_task(void *arg)
@@ -362,14 +379,14 @@ esp_err_t usb_diag_start(usb_diag_capture_callback_t callback)
         ESP_LOGE(TAG, "USB host install failed: %s", esp_err_to_name(result));
         return result;
     }
-    if (xTaskCreate(usb_lib_task, "usb_lib", 4096, NULL, 10, NULL) != pdPASS) {
+    if (xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL, 10, NULL, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 
     const uvc_host_driver_config_t driver_config = {
         .driver_task_stack_size = 4096,
         .driver_task_priority = 10,
-        .xCoreID = tskNO_AFFINITY,
+        .xCoreID = 0,
         .create_background_task = true,
         .event_cb = NULL,
         .user_ctx = NULL,
@@ -379,7 +396,7 @@ esp_err_t usb_diag_start(usb_diag_capture_callback_t callback)
         ESP_LOGE(TAG, "UVC driver install failed: %s", esp_err_to_name(result));
         return result;
     }
-    if (xTaskCreate(snapshot_task, "uvc_snapshot", 8192, NULL, 9, &s_snapshot_task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(snapshot_task, "uvc_snapshot", 8192, NULL, 9, &s_snapshot_task, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "USB host UVC snapshot ready (waiting for explicit capture)");
