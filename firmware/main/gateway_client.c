@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "ice_emotion_link.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -465,6 +466,34 @@ static void handle_json(cJSON *root)
         }
     } else if (strcmp(name->valuestring, "asr.final") == 0 && cJSON_IsString(text)) {
         ESP_LOGI(TAG, "ASR received: %u bytes", (unsigned)strlen(text->valuestring));
+    } else if (strcmp(name->valuestring, "emotion.update") == 0) {
+        // 用户情绪判定结果：由网关在 ASR 之后、LLM 之前推送
+        const cJSON *emotion = cJSON_GetObjectItemCaseSensitive(root, "emotion");
+        const cJSON *intensity_j = cJSON_GetObjectItemCaseSensitive(root, "intensity");
+        const cJSON *confidence_j = cJSON_GetObjectItemCaseSensitive(root, "confidence");
+        const cJSON *trend_j = cJSON_GetObjectItemCaseSensitive(root, "trend");
+        const cJSON *rid_j = cJSON_GetObjectItemCaseSensitive(root, "request_id");
+        if (cJSON_IsString(emotion)) {
+            ice_emotion_link_update(
+                emotion->valuestring,
+                cJSON_IsNumber(intensity_j) ? (float)intensity_j->valuedouble : 0.5f,
+                cJSON_IsNumber(confidence_j) ? (float)confidence_j->valuedouble : 0.5f,
+                cJSON_IsString(trend_j) ? trend_j->valuestring : NULL,
+                cJSON_IsNumber(rid_j) ? (uint32_t)rid_j->valueint : 0);
+        }
+    } else if (strcmp(name->valuestring, "trajectory.update") == 0) {
+        // 社交状态与回复策略：由网关在情绪之后推送
+        const cJSON *tstate = cJSON_GetObjectItemCaseSensitive(root, "state");
+        const cJSON *silence_j = cJSON_GetObjectItemCaseSensitive(root, "silence_ms");
+        const cJSON *pacing_j = cJSON_GetObjectItemCaseSensitive(root, "pacing");
+        if (cJSON_IsString(tstate)) {
+            ice_emotion_link_state_update(tstate->valuestring,
+                cJSON_IsNumber(silence_j) ? (uint32_t)silence_j->valueint : 0);
+            ESP_LOGI(TAG, "trajectory: %s", tstate->valuestring);
+        }
+        if (cJSON_IsString(pacing_j)) {
+            ESP_LOGI(TAG, "pacing: %s", pacing_j->valuestring);
+        }
     } else if (strcmp(name->valuestring, "llm.delta") == 0 && cJSON_IsString(text)) {
         ESP_LOGD(TAG, "LLM delta: %u bytes", (unsigned)strlen(text->valuestring));
     } else if (strcmp(name->valuestring, "tts.start") == 0) {

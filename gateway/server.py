@@ -30,6 +30,8 @@ from providers import (
 from activity import Activity, THEMES
 from debug_panel import CAMERA_MAGIC, DebugHub, process_request
 from scene_vision import visible_faces, warmup as warmup_vision
+import emotion as emotion_mod
+import trajectory as trajectory_mod
 
 LOG = logging.getLogger("icebreaker.gateway")
 _DEFAULT_SF_ASR = SiliconFlowAsrProvider
@@ -47,6 +49,16 @@ REPLY_GRACE_SECONDS = 0.7
 MAX_AMBIENT_BYTES = 16000 * 2 * 8
 AMBIENT_ASR_TIMEOUT_SECONDS = 20
 DEBUG = DebugHub()
+
+
+def _combined_hint(frame, state) -> str:
+    """把单轮情绪提示 + 跨轮社交状态提示合成一段给 LLM 的上下文。"""
+    parts = []
+    if frame is not None:
+        parts.append(frame.prompt_hint())
+    if state is not None:
+        parts.append(state.prompt_hint())
+    return "\n".join(p for p in parts if p)
 
 
 def _provider_name() -> str:
@@ -349,6 +361,32 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
                 await send_json(ws, "error", code="no_speech")
                 return
 
+            # 情绪识别：在 LLM 之前完成，供 prompt 与 TTS 共同使用
+            frame = None
+            await progress("emotion")
+            try:
+                frame = await emotion_mod.analyze_emotion(pcm, recognized)
+                await send_json(ws, "emotion.update", **frame.for_wire())
+            except Exception:
+                LOG.exception("emotion analysis failed; continuing without it")
+                frame = None
+            timings["emotion"] = round((time.perf_counter() - stage_started) * 1000)
+
+            # 情绪轨迹：把单轮情绪升级成"社交状态"，并给出回复策略
+            policy = None
+            state = None
+            if frame is not None:
+                try:
+                    state = trajectory_mod.get_trajectory().observe(
+                        frame, is_silent=not recognized.strip())
+                    policy = state.reply_policy(frame)
+                    await send_json(ws, "trajectory.update", **state.for_wire(),
+                                    silence_ms=policy.silence_ms, pacing=policy.pacing)
+                except Exception:
+                    LOG.exception("trajectory failed; continuing without it")
+                    state = None
+                    policy = None
+
             if opener is None:
                 await progress("llm")
             if opener is not None:
@@ -363,9 +401,11 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
                 provider = _create_llm_provider()
                 if session.activity.state == "active":
                     reply = provider.reply(recognized, history=list(session.activity.history),
-                                           context=session.activity.context(recognized))
+                                           context=session.activity.context(recognized),
+                                           emotion_hint=_combined_hint(frame, state))
                 else:
-                    reply = provider.reply(recognized)
+                    reply = provider.reply(recognized,
+                                           emotion_hint=_combined_hint(frame, state))
                 async for delta in reply:
                     if delta.strip() and "llm_first" not in timings:
                         timings["llm_first"] = round((time.perf_counter() - stage_started) * 1000)
@@ -383,7 +423,11 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
                 await asyncio.sleep(0.05)
                 audio = bytes(3200 * 3)
             else:
-                audio = await synthesize_with_fallback(response)
+                # 优先用策略里的语气（已叠加状态影响），没有则退回单轮情绪参数
+                style = policy.tts_style if policy is not None and policy.tts_style else (
+                    emotion_mod.edge_tts_params(frame.emotion, frame.intensity)
+                    if frame else None)
+                audio = await synthesize_with_fallback(response, voice_style=style)
             timings["tts"] = round((time.perf_counter() - stage_started) * 1000)
             if not audio or len(audio) % 2 or len(audio) > MAX_TTS_BYTES:
                 raise ValueError("Invalid PCM16 audio")

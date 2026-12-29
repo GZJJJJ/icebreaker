@@ -113,9 +113,14 @@ class SiliconFlowLlmProvider:
         self.model = model
 
     async def reply(self, text: str, *, history: list[dict[str, str]] | None = None,
-                    context: str = "") -> AsyncIterator[str]:
+                    context: str = "", emotion_hint: str = "") -> AsyncIterator[str]:
         if not self.api_key or not self.model:
             raise RuntimeError("SILICONFLOW_API_KEY and SILICONFLOW_MODEL are required")
+        system = SYSTEM_PROMPT
+        if context:
+            system += "\n" + context
+        if emotion_hint:
+            system += "\n" + emotion_hint
         started = time.perf_counter()
         first_content_ms = None
         first_reasoning_ms = None
@@ -131,7 +136,7 @@ class SiliconFlowLlmProvider:
                     "stream": True,
                     "max_tokens": 160,
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": system},
                         *([{"role": "user", "content": "本场活动参考资料：\n" + context}] if context else []),
                         *(history or []),
                         {"role": "user", "content": text},
@@ -170,13 +175,18 @@ class EdgeTtsProvider:
     def __init__(self, voice: str = "zh-CN-XiaoxiaoNeural"):
         self.voice = voice
 
-    async def synthesize(self, text: str) -> bytes:
+    async def synthesize(self, text: str, voice_style: dict[str, str] | None = None) -> bytes:
         import edge_tts
         try:
             import imageio_ffmpeg
             ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
         except ImportError:
             ffmpeg = "ffmpeg"
+
+        style = voice_style or {}
+        rate = style.get("rate", "+0%")
+        pitch = style.get("pitch", "+0Hz")
+        volume = style.get("volume", "+0%")
 
         started = time.perf_counter()
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -185,7 +195,8 @@ class EdgeTtsProvider:
             proxy = os.getenv("ICEBREAKER_PROXY_URL") or None
             for attempt in range(2):
                 try:
-                    await edge_tts.Communicate(text, self.voice, proxy=proxy).save(mp3_path)
+                    await edge_tts.Communicate(text, self.voice, rate=rate, pitch=pitch,
+                                               volume=volume, proxy=proxy).save(mp3_path)
                     break
                 except edge_tts.exceptions.NoAudioReceived:
                     if attempt == 1:
@@ -268,13 +279,16 @@ class BailianLlmProvider:
         self.model = model
 
     async def reply(self, text: str, *, history: list[dict[str, str]] | None = None,
-                    context: str = "") -> AsyncIterator[str]:
+                    context: str = "", emotion_hint: str = "") -> AsyncIterator[str]:
         if not self.api_key or not self.model:
             raise RuntimeError("DASHSCOPE_API_KEY and DASHSCOPE_LLM_MODEL are required")
         started = time.perf_counter()
         first_content_ms = None
         reasoning_chars = 0
         finish_reason = None
+        system = SYSTEM_PROMPT
+        if emotion_hint:
+            system += "\n" + emotion_hint
         async with siliconflow_client() as client:
             async with client.stream(
                 "POST",
@@ -285,7 +299,7 @@ class BailianLlmProvider:
                     "stream": True,
                     "max_tokens": 160,
                     "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "system", "content": system},
                         *([{"role": "user", "content": "本场活动参考资料：\n" + context}] if context else []),
                         *(history or []),
                         {"role": "user", "content": text},
@@ -323,7 +337,10 @@ class BailianTtsProvider:
         self.model = model
         self.voice = voice
 
-    async def synthesize(self, text: str) -> bytes:
+    async def synthesize(self, text: str, voice_style: dict[str, str] | None = None) -> bytes:
+        # 注意：qwen3-tts-flash 的 HTTP API 只接受 text/voice/language_type，
+        # 不支持语速/音调参数。voice_style 在百炼路径下被忽略，
+        # 仅当回退到 Edge TTS 时才生效（见 synthesize_with_fallback）。
         if not self.api_key:
             raise RuntimeError("DASHSCOPE_API_KEY is required")
         started = time.perf_counter()
@@ -352,7 +369,8 @@ class BailianTtsProvider:
             return pcm
 
 
-async def synthesize_with_fallback(text: str, api_key: str = "") -> bytes:
+async def synthesize_with_fallback(text: str, api_key: str = "",
+                                   voice_style: dict[str, str] | None = None) -> bytes:
     if os.getenv("ICEBREAKER_PROVIDER", "bailian").strip().lower() != "siliconflow":
         key = api_key or load_dashscope_api_key()
         if key:
@@ -361,7 +379,8 @@ async def synthesize_with_fallback(text: str, api_key: str = "") -> bytes:
                     key,
                     os.getenv("DASHSCOPE_TTS_MODEL", "qwen3-tts-flash"),
                     os.getenv("DASHSCOPE_TTS_VOICE", "Cherry"),
-                ).synthesize(text)
+                ).synthesize(text, voice_style=voice_style)
             except Exception as exc:
                 LOG.warning("bailian tts failed (%s); falling back to Edge TTS", type(exc).__name__)
-    return await EdgeTtsProvider(os.getenv("EDGE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")).synthesize(text)
+    return await EdgeTtsProvider(os.getenv("EDGE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")).synthesize(
+        text, voice_style=voice_style)

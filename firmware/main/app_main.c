@@ -27,6 +27,7 @@
 #include "device_config.h"
 #include "gateway_client.h"
 #include "standalone_host.h"
+#include "ice_emotion_link.h"
 #include "cJSON.h"
 #include "usb_diag.h"
 #include "app_state.h"
@@ -291,7 +292,10 @@ static void capture_task(void *arg)
                 const int64_t now = esp_timer_get_time();
                 if (gateway_client_vision_enabled() && !gateway_client_host_turn())
                     gateway_client_request_scene();
+                // 情绪/社交状态闸门：用户连续沉默或情绪低时，不主动插话（方向三）
+                const bool mood_allows_hint = ice_emotion_link_accept_proactive();
                 if (!gateway_client_host_turn() && gateway_client_hints_enabled() && s_silence_ms >= 25000 &&
+                    mood_allows_hint &&
                     (s_last_hint_at == 0 || now - s_last_hint_at >= 60000000LL) &&
                     gateway_client_hint_request((uint32_t)s_silence_ms) == ESP_OK) {
                     s_last_hint_at = now;
@@ -1117,6 +1121,7 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(1800));
 
     ESP_ERROR_CHECK(board_init());
+    ice_emotion_link_init();
     board_display_status("boot", THEMES[s_selected_theme], s_hint_consent);
     ESP_ERROR_CHECK(audio_player_init(player_event));
     ESP_ERROR_CHECK(button_init());
