@@ -19,12 +19,21 @@ from typing import NamedTuple
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from providers import SiliconFlowAsrProvider, SiliconFlowLlmProvider, synthesize_with_fallback
+from providers import (
+    BailianAsrProvider,
+    BailianLlmProvider,
+    SiliconFlowAsrProvider,
+    SiliconFlowLlmProvider,
+    load_dashscope_api_key,
+    synthesize_with_fallback,
+)
 from activity import Activity, THEMES
 from debug_panel import CAMERA_MAGIC, DebugHub, process_request
 from scene_vision import visible_faces, warmup as warmup_vision
 
 LOG = logging.getLogger("icebreaker.gateway")
+_DEFAULT_SF_ASR = SiliconFlowAsrProvider
+_DEFAULT_SF_LLM = SiliconFlowLlmProvider
 REPLY_TIMEOUT_SECONDS = 120
 HINT_TIMEOUT_SECONDS = 30
 MAX_CAPTURE_BYTES = 16000 * 2 * 30
@@ -40,7 +49,11 @@ AMBIENT_ASR_TIMEOUT_SECONDS = 20
 DEBUG = DebugHub()
 
 
-def load_api_key() -> str:
+def _provider_name() -> str:
+    return os.getenv("ICEBREAKER_PROVIDER", "bailian").strip().lower() or "bailian"
+
+
+def _load_siliconflow_api_key() -> str:
     key = os.getenv("SILICONFLOW_API_KEY")
     if key:
         return key
@@ -53,6 +66,38 @@ def load_api_key() -> str:
                 if separator in line:
                     return line.split(separator, 1)[1].strip()
     return ""
+
+
+def load_api_key() -> str:
+    if _provider_name() != "siliconflow":
+        key = load_dashscope_api_key()
+        if key:
+            return key
+    return _load_siliconflow_api_key()
+
+
+def _create_asr_provider():
+    if SiliconFlowAsrProvider is not _DEFAULT_SF_ASR or _provider_name() == "siliconflow":
+        return SiliconFlowAsrProvider(
+            load_api_key(),
+            os.getenv("SILICONFLOW_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall"),
+        )
+    return BailianAsrProvider(
+        load_api_key(),
+        os.getenv("DASHSCOPE_ASR_MODEL", "qwen3-asr-flash"),
+    )
+
+
+def _create_llm_provider():
+    if SiliconFlowLlmProvider is not _DEFAULT_SF_LLM or _provider_name() == "siliconflow":
+        return SiliconFlowLlmProvider(
+            load_api_key(),
+            os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-7B-Instruct"),
+        )
+    return BailianLlmProvider(
+        load_api_key(),
+        os.getenv("DASHSCOPE_LLM_MODEL", "qwen-flash"),
+    )
 
 
 def encode_event(event: str, **payload: Any) -> str:
@@ -162,9 +207,7 @@ async def run_ambient(ws: ServerConnection, session: Session, job: SpeechWindow)
                 if session.mock:
                     text = "这是同桌聊天的 Mock 转写。"
                 else:
-                    text = await SiliconFlowAsrProvider(
-                        load_api_key(), os.getenv("SILICONFLOW_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall")
-                    ).transcribe(pcm)
+                    text = await _create_asr_provider().transcribe(pcm)
             if (session.activity is not activity or activity.state != "active" or
                     activity.activity_id != activity_id):
                 return
@@ -236,9 +279,7 @@ async def generate_hint(session: Session) -> str:
     if session.mock:
         return "最近有没有一件让你觉得有趣的小事？"
     response = ""
-    provider = SiliconFlowLlmProvider(
-        load_api_key(), os.getenv("SILICONFLOW_MODEL", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B")
-    )
+    provider = _create_llm_provider()
     async for delta in provider.reply(
         prompt, history=list(session.activity.history), context=session.activity.context()
     ):
@@ -298,10 +339,7 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
             elif session.mock:
                 recognized = "这是一次 Mock 语音输入。"
             else:
-                recognized = await SiliconFlowAsrProvider(
-                    load_api_key(),
-                    os.getenv("SILICONFLOW_ASR_MODEL", "FunAudioLLM/SenseVoiceSmall"),
-                ).transcribe(pcm)
+                recognized = await _create_asr_provider().transcribe(pcm)
             if transcript is None and opener is None:
                 timings["asr"] = round((time.perf_counter() - stage_started) * 1000)
             if opener is None:
@@ -322,9 +360,7 @@ async def run_reply(ws: ServerConnection, session: Session, pcm: bytes, *,
                 await send_json(ws, "llm.delta", text=response)
             else:
                 response = ""
-                provider = SiliconFlowLlmProvider(
-                    load_api_key(), os.getenv("SILICONFLOW_MODEL", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B")
-                )
+                provider = _create_llm_provider()
                 if session.activity.state == "active":
                     reply = provider.reply(recognized, history=list(session.activity.history),
                                            context=session.activity.context(recognized))

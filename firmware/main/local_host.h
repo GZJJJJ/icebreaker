@@ -79,5 +79,8 @@ bool local_host_addressed_request(const char *text, char *question_out, size_t q
 char *local_host_build_llm_request(const local_host_t *host, const char *model,
                                    const char *user_text, bool is_hint, uint32_t silence_ms);
 char *local_host_build_tts_request(const char *model, const char *voice, const char *text);
+char *local_host_build_bailian_tts_request(const char *model, const char *voice, const char *text);
+bool local_host_parse_bailian_tts_url(const char *json, char *url_out, size_t url_size);
+bool local_host_strip_wav_header(const uint8_t *wav, size_t wav_len, size_t *pcm_offset);
 bool local_host_parse_asr_response(const char *json, char *out, size_t out_size);
 bool local_host_parse_llm_response(const char *json, char *out, size_t out_size);

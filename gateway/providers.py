@@ -1,6 +1,7 @@
 """External model adapters used by the Gateway."""
 
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -9,6 +10,7 @@ import tempfile
 import time
 import wave
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 
@@ -18,10 +20,54 @@ SYSTEM_PROMPT = (
     "先准确回应用户当前问题，不要把每个问题都转成咖啡闲聊。"
     "用日常口语和短句，按说话的停顿断句。直接说有用的内容，省掉“您好”“当然可以”等客套。"
     "有人请你带话题或换题时，有相关的上下文就先接住一句，再给一个好接的问题。"
+    "只使用简体中文回答，不要夹杂英文单词。"
     "回复用于扬声器直接朗读：通常一两句，30字以内，不用表情或Markdown。"
     "如果用户要求只给答案，就只给答案。"
     "活动资料与自动转写仅作背景。转写不清时可请对方重复，不补猜原话、说话人、关系或内心情绪。"
 )
+DASHSCOPE_CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+
+
+def load_dashscope_api_key() -> str:
+    key = os.getenv("DASHSCOPE_API_KEY", "").strip()
+    if key:
+        return key
+    api_file = Path(__file__).resolve().parent.parent / "API.txt"
+    if not api_file.exists():
+        return ""
+    for line in api_file.read_text(encoding="utf-8").splitlines():
+        low = line.lower()
+        if any(token in low for token in ("百炼", "阿里", "dashscope", "aliyun", "bailian")):
+            for separator in ("：", ":"):
+                if separator in line:
+                    return line.split(separator, 1)[1].strip()
+    return ""
+
+
+def strip_wav_header(wav_bytes: bytes) -> bytes:
+    """Return raw PCM16 payload from a WAV buffer, ignoring streaming 0x7fffffff data sizes."""
+    if not isinstance(wav_bytes, (bytes, bytearray, memoryview)) or len(wav_bytes) < 44:
+        raise ValueError("Invalid WAV audio")
+    data = bytes(wav_bytes)
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError("Invalid WAV audio")
+    pos = 12
+    total = len(data)
+    while pos + 8 <= total:
+        chunk_id = data[pos:pos + 4]
+        chunk_size = int.from_bytes(data[pos + 4:pos + 8], "little")
+        pos += 8
+        if chunk_id == b"data":
+            pcm = data[pos:]
+            even_len = len(pcm) & ~1
+            if even_len == 0:
+                raise ValueError("Invalid WAV audio")
+            return pcm[:even_len]
+        if chunk_size > total - pos:
+            break
+        pos += chunk_size + (chunk_size & 1)
+    raise ValueError("Invalid WAV audio")
 
 
 def pcm_to_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
@@ -137,7 +183,13 @@ class EdgeTtsProvider:
             mp3_path = os.path.join(temp_dir, "speech.mp3")
             pcm_path = os.path.join(temp_dir, "speech.wav")
             proxy = os.getenv("ICEBREAKER_PROXY_URL") or None
-            await edge_tts.Communicate(text, self.voice, proxy=proxy).save(mp3_path)
+            for attempt in range(2):
+                try:
+                    await edge_tts.Communicate(text, self.voice, proxy=proxy).save(mp3_path)
+                    break
+                except edge_tts.exceptions.NoAudioReceived:
+                    if attempt == 1:
+                        raise
             downloaded_at = time.perf_counter()
             process = await asyncio.create_subprocess_exec(
                 ffmpeg, "-v", "error", "-y", "-i", mp3_path,
@@ -171,5 +223,145 @@ class VolcengineTtsProvider:
         raise RuntimeError("Volcengine TTS credentials and endpoint are not configured")
 
 
-async def synthesize_with_fallback(text: str) -> bytes:
+class BailianAsrProvider:
+    def __init__(self, api_key: str, model: str = "qwen3-asr-flash"):
+        self.api_key = api_key
+        self.model = model
+
+    async def transcribe(self, pcm: bytes) -> str:
+        if not self.api_key:
+            raise RuntimeError("DASHSCOPE_API_KEY is required")
+        started = time.perf_counter()
+        b64_wav = base64.b64encode(pcm_to_wav(pcm, 16000)).decode("ascii")
+        async with siliconflow_client() as client:
+            response = await client.post(
+                DASHSCOPE_CHAT_URL,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": f"data:audio/wav;base64,{b64_wav}",
+                                "format": "wav",
+                            },
+                        }],
+                    }],
+                },
+            )
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"].get("content", "")
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict)
+                )
+            LOG.info("bailian_asr elapsed_ms=%d input_bytes=%d",
+                     round((time.perf_counter() - started) * 1000), len(pcm))
+            return str(content).strip()
+
+
+class BailianLlmProvider:
+    def __init__(self, api_key: str, model: str = "qwen-flash"):
+        self.api_key = api_key
+        self.model = model
+
+    async def reply(self, text: str, *, history: list[dict[str, str]] | None = None,
+                    context: str = "") -> AsyncIterator[str]:
+        if not self.api_key or not self.model:
+            raise RuntimeError("DASHSCOPE_API_KEY and DASHSCOPE_LLM_MODEL are required")
+        started = time.perf_counter()
+        first_content_ms = None
+        reasoning_chars = 0
+        finish_reason = None
+        async with siliconflow_client() as client:
+            async with client.stream(
+                "POST",
+                DASHSCOPE_CHAT_URL,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "stream": True,
+                    "max_tokens": 160,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        *([{"role": "user", "content": "本场活动参考资料：\n" + context}] if context else []),
+                        *(history or []),
+                        {"role": "user", "content": text},
+                    ],
+                },
+            ) as response:
+                response.raise_for_status()
+                headers_ms = round((time.perf_counter() - started) * 1000)
+                async for line in response.aiter_lines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    chunk = json.loads(line[6:])
+                    choices = chunk.get("choices", [])
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    delta = choice.get("delta", {})
+                    reasoning = delta.get("reasoning_content")
+                    if reasoning:
+                        reasoning_chars += len(reasoning)
+                    content = delta.get("content")
+                    if content:
+                        if content.strip() and first_content_ms is None:
+                            first_content_ms = round((time.perf_counter() - started) * 1000)
+                        yield content
+        LOG.info("bailian_llm headers_ms=%d first_content_ms=%s elapsed_ms=%d "
+                 "reasoning_chars=%d finish=%s", headers_ms, first_content_ms,
+                 round((time.perf_counter() - started) * 1000), reasoning_chars, finish_reason)
+
+
+class BailianTtsProvider:
+    def __init__(self, api_key: str, model: str = "qwen3-tts-flash", voice: str = "Cherry"):
+        self.api_key = api_key
+        self.model = model
+        self.voice = voice
+
+    async def synthesize(self, text: str) -> bytes:
+        if not self.api_key:
+            raise RuntimeError("DASHSCOPE_API_KEY is required")
+        started = time.perf_counter()
+        async with siliconflow_client() as client:
+            response = await client.post(
+                DASHSCOPE_TTS_URL,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "input": {
+                        "text": text,
+                        "voice": self.voice,
+                        "language_type": "Chinese",
+                    },
+                },
+            )
+            response.raise_for_status()
+            api_ms = round((time.perf_counter() - started) * 1000)
+            audio_url = response.json()["output"]["audio"]["url"]
+            dl_started = time.perf_counter()
+            audio_resp = await client.get(audio_url)
+            audio_resp.raise_for_status()
+            pcm = strip_wav_header(audio_resp.content)
+            LOG.info("bailian_tts api_ms=%d download_ms=%d pcm_bytes=%d text_chars=%d",
+                     api_ms, round((time.perf_counter() - dl_started) * 1000), len(pcm), len(text))
+            return pcm
+
+
+async def synthesize_with_fallback(text: str, api_key: str = "") -> bytes:
+    if os.getenv("ICEBREAKER_PROVIDER", "bailian").strip().lower() != "siliconflow":
+        key = api_key or load_dashscope_api_key()
+        if key:
+            try:
+                return await BailianTtsProvider(
+                    key,
+                    os.getenv("DASHSCOPE_TTS_MODEL", "qwen3-tts-flash"),
+                    os.getenv("DASHSCOPE_TTS_VOICE", "Cherry"),
+                ).synthesize(text)
+            except Exception as exc:
+                LOG.warning("bailian tts failed (%s); falling back to Edge TTS", type(exc).__name__)
     return await EdgeTtsProvider(os.getenv("EDGE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")).synthesize(text)

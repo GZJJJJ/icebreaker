@@ -9,7 +9,7 @@ typedef struct {
     char wifi_ssid[33];
     char wifi_pass[65];
     char gateway_uri[128];
-    char api_key[128];
+    char api_key[160];
     char asr_model[96];
     char llm_model[96];
     char tts_model[96];

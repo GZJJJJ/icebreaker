@@ -81,6 +81,7 @@ static const char *const SYSTEM_PROMPT =
     "先准确回应用户当前问题，不要把每个问题都转成咖啡闲聊。"
     "用日常口语和短句，按说话的停顿断句。直接说有用的内容，省掉“您好”“当然可以”等客套。"
     "有人请你带话题或换题时，有相关的上下文就先接住一句，再给一个好接的问题。"
+    "只使用简体中文回答，不要夹杂英文单词。"
     "回复用于扬声器直接朗读：通常一两句，30字以内，不用表情或Markdown。"
     "如果用户要求只给答案，就只给答案。"
     "活动资料与自动转写仅作背景。转写不清时可请对方重复，不补猜原话、说话人、关系或内心情绪。";
@@ -853,6 +854,87 @@ char *local_host_build_tts_request(const char *model, const char *voice, const c
     return out;
 }
 
+char *local_host_build_bailian_tts_request(const char *model, const char *voice, const char *text)
+{
+    if (model == NULL || voice == NULL || text == NULL || text[0] == '\0') {
+        return NULL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return NULL;
+    }
+    cJSON_AddStringToObject(root, "model", model);
+    cJSON *input = cJSON_AddObjectToObject(root, "input");
+    if (input == NULL) {
+        cJSON_Delete(root);
+        return NULL;
+    }
+    cJSON_AddStringToObject(input, "text", text);
+    cJSON_AddStringToObject(input, "voice", voice);
+    cJSON_AddStringToObject(input, "language_type", "Chinese");
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+bool local_host_parse_bailian_tts_url(const char *json, char *url_out, size_t url_size)
+{
+    if (json == NULL || url_out == NULL || url_size == 0) {
+        return false;
+    }
+    url_out[0] = '\0';
+    cJSON *root = cJSON_Parse(json);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    bool ok = false;
+    const cJSON *output = cJSON_GetObjectItemCaseSensitive(root, "output");
+    const cJSON *audio = cJSON_IsObject(output) ? cJSON_GetObjectItemCaseSensitive(output, "audio") : NULL;
+    const cJSON *url = cJSON_IsObject(audio) ? cJSON_GetObjectItemCaseSensitive(audio, "url") : NULL;
+    if (cJSON_IsString(url) && url->valuestring[0] != '\0' && strlen(url->valuestring) < url_size) {
+        safe_copy(url_out, url_size, url->valuestring);
+        ok = true;
+    }
+    cJSON_Delete(root);
+    return ok;
+}
+
+bool local_host_strip_wav_header(const uint8_t *wav, size_t wav_len, size_t *pcm_offset)
+{
+    if (wav == NULL || pcm_offset == NULL || wav_len < 44) {
+        return false;
+    }
+    *pcm_offset = 0;
+    if (memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+    size_t pos = 12;
+    while (pos + 8 <= wav_len) {
+        const uint8_t *chunk_id = wav + pos;
+        const uint32_t chunk_size =
+            (uint32_t)wav[pos + 4] |
+            ((uint32_t)wav[pos + 5] << 8) |
+            ((uint32_t)wav[pos + 6] << 16) |
+            ((uint32_t)wav[pos + 7] << 24);
+        pos += 8;
+        if (memcmp(chunk_id, "data", 4) == 0) {
+            // Ignore streaming placeholder sizes (e.g. 0x7fffffff from Bailian TTS).
+            if (wav_len - pos < 2) {
+                return false;
+            }
+            *pcm_offset = pos;
+            return true;
+        }
+        const size_t pad = (size_t)(chunk_size & 1u);
+        if ((size_t)chunk_size > wav_len - pos || pad > (wav_len - pos) - (size_t)chunk_size) {
+            break;
+        }
+        pos += (size_t)chunk_size + pad;
+    }
+    return false;
+}
+
 bool local_host_parse_asr_response(const char *json, char *out, size_t out_size)
 {
     if (json == NULL || out == NULL || out_size == 0) {
@@ -864,11 +946,36 @@ bool local_host_parse_asr_response(const char *json, char *out, size_t out_size)
         cJSON_Delete(root);
         return false;
     }
-    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
     bool ok = false;
+    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
     if (cJSON_IsString(text)) {
         trim_copy(text->valuestring, out, out_size);
         ok = true;
+    } else {
+        // Bailian compatible-mode chat/completions response for qwen3-asr-flash.
+        const cJSON *choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
+        const cJSON *first = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
+        const cJSON *message = cJSON_IsObject(first) ? cJSON_GetObjectItemCaseSensitive(first, "message") : NULL;
+        const cJSON *content = cJSON_IsObject(message) ? cJSON_GetObjectItemCaseSensitive(message, "content") : NULL;
+        if (cJSON_IsString(content)) {
+            trim_copy(content->valuestring, out, out_size);
+            ok = true;
+        } else if (cJSON_IsArray(content)) {
+            size_t pos = 0;
+            const int n = cJSON_GetArraySize(content);
+            for (int i = 0; i < n; ++i) {
+                const cJSON *part = cJSON_GetArrayItem(content, i);
+                const cJSON *ptxt = cJSON_IsObject(part) ? cJSON_GetObjectItemCaseSensitive(part, "text") : NULL;
+                if (cJSON_IsString(ptxt) && pos + 1 < out_size) {
+                    safe_copy(out + pos, out_size - pos, ptxt->valuestring);
+                    pos = strlen(out);
+                }
+            }
+            char trimmed[512];
+            trim_copy(out, trimmed, sizeof(trimmed));
+            safe_copy(out, out_size, trimmed);
+            ok = true;
+        }
     }
     cJSON_Delete(root);
     return ok;

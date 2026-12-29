@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Flash,
     [string]$Port = "COM4",
     [switch]$Standalone,
@@ -21,28 +21,54 @@ function Set-SdkconfigString {
     Set-Content -Path $Path -Value $raw -NoNewline
 }
 
-function Read-SiliconFlowKey {
-    if ($env:SILICONFLOW_API_KEY) { return $env:SILICONFLOW_API_KEY.Trim() }
+function Read-CloudApiKey {
+    if ($env:DASHSCOPE_API_KEY) { return $env:DASHSCOPE_API_KEY.Trim() }
     $apiFile = Join-Path $PSScriptRoot "..\API.txt"
-    if (-not (Test-Path $apiFile)) { return "" }
-    foreach ($line in Get-Content $apiFile -Encoding UTF8) {
-        if ($line.ToLowerInvariant().Contains("siliconflow")) {
-            foreach ($sep in @([char]0xFF1A, ':')) {
-                $idx = $line.IndexOf($sep)
-                if ($idx -ge 0) { return $line.Substring($idx + 1).Trim() }
+    if (Test-Path $apiFile) {
+        foreach ($line in Get-Content $apiFile -Encoding UTF8) {
+            $low = $line.ToLowerInvariant()
+            if ($low.Contains("百炼") -or $low.Contains("阿里") -or $low.Contains("dashscope") -or $low.Contains("aliyun") -or $low.Contains("bailian")) {
+                foreach ($sep in @([char]0xFF1A, ':')) {
+                    $idx = $line.IndexOf($sep)
+                    if ($idx -ge 0) {
+                        return @{ Provider = "bailian"; Key = $line.Substring($idx + 1).Trim() }
+                    }
+                }
             }
         }
     }
-    return ""
+    if ($env:SILICONFLOW_API_KEY) { return @{ Provider = "siliconflow"; Key = $env:SILICONFLOW_API_KEY.Trim() } }
+    if (Test-Path $apiFile) {
+        foreach ($line in Get-Content $apiFile -Encoding UTF8) {
+            if ($line.ToLowerInvariant().Contains("siliconflow")) {
+                foreach ($sep in @([char]0xFF1A, ':')) {
+                    $idx = $line.IndexOf($sep)
+                    if ($idx -ge 0) {
+                        return @{ Provider = "siliconflow"; Key = $line.Substring($idx + 1).Trim() }
+                    }
+                }
+            }
+        }
+    }
+    return @{ Provider = ""; Key = "" }
 }
 
 function Apply-ModeSdkconfig {
     param([string]$SdkPath)
     if ($Standalone) {
         Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_GATEWAY_URI" -Value ""
-        $apiKey = Read-SiliconFlowKey
-        if ($apiKey) {
-            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_SILICONFLOW_API_KEY" -Value $apiKey
+        $cloud = Read-CloudApiKey
+        if ($cloud -is [string]) {
+            $cloud = @{ Provider = "bailian"; Key = $cloud }
+        }
+        if ($cloud.Key) {
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_SILICONFLOW_API_KEY" -Value $cloud.Key
+        }
+        if ($cloud.Provider -eq "bailian") {
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_ASR_MODEL" -Value "qwen3-asr-flash"
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_LLM_MODEL" -Value "qwen-flash"
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_TTS_MODEL" -Value "qwen3-tts-flash"
+            Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_TTS_VOICE" -Value "Cherry"
         }
     } elseif ($GatewayUri) {
         Set-SdkconfigString -Path $SdkPath -Key "CONFIG_ICEBREAKER_GATEWAY_URI" -Value $GatewayUri

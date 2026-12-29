@@ -72,7 +72,7 @@ esp_err_t device_config_init(void)
         for (size_t i = 0; i < sizeof(CFG_FIELDS) / sizeof(CFG_FIELDS[0]); ++i) {
             const cfg_field_t *f = &CFG_FIELDS[i];
             size_t len = f->cap;
-            char buf[128];
+            char buf[160];
             if (len > sizeof(buf)) {
                 len = sizeof(buf);
             }

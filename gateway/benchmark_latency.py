@@ -10,12 +10,12 @@ import time
 
 from websockets.asyncio.client import connect
 
-from providers import EdgeTtsProvider
+from providers import synthesize_with_fallback
 
 
 async def benchmark(uri: str, runs: int) -> list[dict]:
     # Use the same deterministic input in every turn; input synthesis is not timed.
-    source = await EdgeTtsProvider().synthesize("请只回答一加一等于几。")
+    source = await synthesize_with_fallback("请只回答一加一等于几。")
     samples = array.array("h", source)
     pcm = array.array("h", (samples[i * 3 // 2] for i in range(len(samples) * 2 // 3))).tobytes()
     results = []

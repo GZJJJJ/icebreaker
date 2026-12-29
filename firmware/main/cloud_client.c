@@ -21,6 +21,61 @@ static bool s_spiffs_ready;
 static SemaphoreHandle_t s_sf_mutex;
 static portMUX_TYPE s_sf_init_mux = portMUX_INITIALIZER_UNLOCKED;
 static esp_http_client_handle_t s_sf_client;
+static char s_sf_host[64];
+
+static const char *DASHSCOPE_CHAT_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+static const char *DASHSCOPE_TTS_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation";
+static const char *SILICONFLOW_ASR_URL = "https://api.siliconflow.cn/v1/audio/transcriptions";
+static const char *SILICONFLOW_CHAT_URL = "https://api.siliconflow.cn/v1/chat/completions";
+static const char *SILICONFLOW_TTS_URL = "https://api.siliconflow.cn/v1/audio/speech";
+
+static bool is_bailian_model(const char *model)
+{
+    return model != NULL && model[0] != '\0' && strchr(model, '/') == NULL;
+}
+
+static void extract_url_host(const char *url, char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (url == NULL) {
+        return;
+    }
+    const char *p = strstr(url, "://");
+    p = (p != NULL) ? (p + 3) : url;
+    size_t n = 0;
+    while (p[n] != '\0' && p[n] != '/' && p[n] != ':' && n + 1 < out_size) {
+        out[n] = p[n];
+        n++;
+    }
+    out[n] = '\0';
+}
+
+static size_t base64_encode_block(const uint8_t *in, size_t len, char *out)
+{
+    static const char TBL[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0;
+    size_t o = 0;
+    while (i + 3 <= len) {
+        const uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | (uint32_t)in[i + 2];
+        out[o++] = TBL[(v >> 18) & 0x3fu];
+        out[o++] = TBL[(v >> 12) & 0x3fu];
+        out[o++] = TBL[(v >> 6) & 0x3fu];
+        out[o++] = TBL[v & 0x3fu];
+        i += 3;
+    }
+    if (i < len) {
+        const uint32_t v = ((uint32_t)in[i] << 16) |
+                           ((i + 1 < len ? (uint32_t)in[i + 1] : 0u) << 8);
+        out[o++] = TBL[(v >> 18) & 0x3fu];
+        out[o++] = TBL[(v >> 12) & 0x3fu];
+        out[o++] = (i + 1 < len) ? TBL[(v >> 6) & 0x3fu] : '=';
+        out[o++] = '=';
+    }
+    return o;
+}
 
 static void lock_sf(void)
 {
@@ -311,7 +366,7 @@ static esp_http_client_handle_t init_sf_post(const char *url, const char *api_ke
     if (client == NULL) {
         return NULL;
     }
-    char auth[160];
+    char auth[192];
     snprintf(auth, sizeof(auth), "Bearer %s", api_key);
     esp_http_client_set_header(client, "Authorization", auth);
     esp_http_client_set_header(client, "Content-Type", content_type);
@@ -322,8 +377,16 @@ static esp_err_t open_sf_post(const char *url, const char *api_key, const char *
                               int write_len, esp_http_client_handle_t *out_client)
 {
     *out_client = NULL;
+    char want_host[64];
+    extract_url_host(url, want_host, sizeof(want_host));
+    if (s_sf_client != NULL && strcmp(s_sf_host, want_host) != 0) {
+        esp_http_client_close(s_sf_client);
+        esp_http_client_cleanup(s_sf_client);
+        s_sf_client = NULL;
+        s_sf_host[0] = '\0';
+    }
     if (s_sf_client != NULL) {
-        char auth[160];
+        char auth[192];
         snprintf(auth, sizeof(auth), "Bearer %s", api_key);
         esp_http_client_clear_response_buffer(s_sf_client);
         esp_http_client_set_url(s_sf_client, url);
@@ -339,6 +402,7 @@ static esp_err_t open_sf_post(const char *url, const char *api_key, const char *
         esp_http_client_close(s_sf_client);
         esp_http_client_cleanup(s_sf_client);
         s_sf_client = NULL;
+        s_sf_host[0] = '\0';
     }
 
     s_sf_client = init_sf_post(url, api_key, content_type, 8000);
@@ -350,8 +414,10 @@ static esp_err_t open_sf_post(const char *url, const char *api_key, const char *
         esp_http_client_close(s_sf_client);
         esp_http_client_cleanup(s_sf_client);
         s_sf_client = NULL;
+        s_sf_host[0] = '\0';
         return err;
     }
+    strlcpy(s_sf_host, want_host, sizeof(s_sf_host));
     esp_http_client_set_timeout_ms(s_sf_client, 1500);
     *out_client = s_sf_client;
     return ESP_OK;
@@ -363,6 +429,7 @@ static void finish_sf_post(bool keep_alive_ok)
         esp_http_client_close(s_sf_client);
         esp_http_client_cleanup(s_sf_client);
         s_sf_client = NULL;
+        s_sf_host[0] = '\0';
     }
 }
 
@@ -396,6 +463,102 @@ static void build_wav_header(uint8_t hdr[44], uint32_t pcm_bytes, uint32_t sampl
     hdr[43] = (uint8_t)((pcm_bytes >> 24) & 0xffu);
 }
 
+static esp_err_t cloud_client_asr_bailian(const device_config_t *cfg, const uint8_t *pcm16_16k, size_t pcm_len,
+                                          char *out_text, size_t out_size, uint32_t *elapsed_ms,
+                                          const cloud_cancel_t *cancel)
+{
+    char prefix[256];
+    const char *suffix = "\",\"format\":\"wav\"}}]}}";
+    const int prefix_len = snprintf(
+        prefix, sizeof(prefix),
+        "{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\","
+        "\"input_audio\":{\"data\":\"data:audio/wav;base64,",
+        cfg->asr_model);
+    const size_t suffix_len = strlen(suffix);
+    if (prefix_len <= 0 || prefix_len >= (int)sizeof(prefix)) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    uint8_t *stage = alloc_psram_or_heap(3072);
+    char *b64 = (char *)alloc_psram_or_heap(4096);
+    if (stage == NULL || b64 == NULL) {
+        free(stage);
+        free(b64);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const size_t wav_total = 44u + pcm_len;
+    const size_t b64_total = ((wav_total + 2u) / 3u) * 4u;
+    const int total_write = prefix_len + (int)b64_total + (int)suffix_len;
+    uint8_t wav_hdr[44];
+    build_wav_header(wav_hdr, (uint32_t)pcm_len, 16000);
+
+    const int64_t started = now_ms();
+    const int64_t deadline = started + 20000;
+
+    lock_sf();
+    esp_http_client_handle_t client = NULL;
+    esp_err_t err = open_sf_post(
+        DASHSCOPE_CHAT_URL, cfg->api_key, "application/json", total_write, &client);
+    bool keep_ok = false;
+    if (err == ESP_OK) {
+        err = write_all_cancellable(client, (const uint8_t *)prefix, (size_t)prefix_len, deadline, cancel);
+    }
+    if (err == ESP_OK) {
+        size_t pos = 0;
+        while (pos < wav_total && err == ESP_OK) {
+            size_t take = 0;
+            while (take < 3072u && pos < wav_total) {
+                if (pos < 44u) {
+                    const size_t avail = 44u - pos;
+                    const size_t n = avail < (3072u - take) ? avail : (3072u - take);
+                    memcpy(stage + take, wav_hdr + pos, n);
+                    take += n;
+                    pos += n;
+                } else {
+                    const size_t pcm_off = pos - 44u;
+                    const size_t avail = pcm_len - pcm_off;
+                    const size_t n = avail < (3072u - take) ? avail : (3072u - take);
+                    memcpy(stage + take, pcm16_16k + pcm_off, n);
+                    take += n;
+                    pos += n;
+                }
+            }
+            const size_t enc = base64_encode_block(stage, take, b64);
+            err = write_all_cancellable(client, (const uint8_t *)b64, enc, deadline, cancel);
+        }
+    }
+    free(stage);
+    free(b64);
+    if (err == ESP_OK) {
+        err = write_all_cancellable(client, (const uint8_t *)suffix, suffix_len, deadline, cancel);
+        if (err == ESP_OK) err = fetch_headers_cancellable(client, deadline, cancel);
+
+        const int status = err == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+        uint8_t *body = NULL;
+        size_t body_len = 0;
+        if (err == ESP_OK) {
+            err = read_body_cancellable(client, 16 * 1024, &body, &body_len, deadline, cancel);
+        }
+        keep_ok = (err == ESP_OK && status == 200 && esp_http_client_is_complete_data_received(client));
+        if (err == ESP_OK && status != 200) {
+            ESP_LOGW(TAG, "Bailian ASR HTTP %d", status);
+            err = ESP_FAIL;
+        }
+        if (err == ESP_OK && !local_host_parse_asr_response((const char *)body, out_text, out_size)) {
+            err = ESP_FAIL;
+        }
+        free(body);
+    }
+
+    finish_sf_post(keep_ok);
+    unlock_sf();
+    if (elapsed_ms != NULL) {
+        *elapsed_ms = (uint32_t)(now_ms() - started);
+    }
+    return err;
+}
+
 esp_err_t cloud_client_asr(const device_config_t *cfg, const uint8_t *pcm16_16k, size_t pcm_len,
                            char *out_text, size_t out_size, uint32_t *elapsed_ms,
                            const cloud_cancel_t *cancel)
@@ -405,6 +568,10 @@ esp_err_t cloud_client_asr(const device_config_t *cfg, const uint8_t *pcm16_16k,
     if (cfg == NULL || cfg->api_key[0] == '\0' || pcm16_16k == NULL || pcm_len == 0 ||
         out_text == NULL || out_size == 0) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    if (is_bailian_model(cfg->asr_model)) {
+        return cloud_client_asr_bailian(cfg, pcm16_16k, pcm_len, out_text, out_size, elapsed_ms, cancel);
     }
 
     static const char *BOUNDARY = "----IcebreakerForm7MA4YWxkTrZu0gW";
@@ -439,7 +606,7 @@ esp_err_t cloud_client_asr(const device_config_t *cfg, const uint8_t *pcm16_16k,
     lock_sf();
     esp_http_client_handle_t client = NULL;
     esp_err_t err = open_sf_post(
-        "https://api.siliconflow.cn/v1/audio/transcriptions",
+        SILICONFLOW_ASR_URL,
         cfg->api_key, content_type, total_write, &client);
     if (err == ESP_OK) {
         err = write_all_cancellable(client, (const uint8_t *)prefix, (size_t)prefix_len, deadline, cancel);
@@ -493,12 +660,11 @@ esp_err_t cloud_client_llm(const device_config_t *cfg, const char *request_json,
     const int64_t started = now_ms();
     const int64_t deadline = started + 30000;
     const size_t req_len = strlen(request_json);
+    const char *url = is_bailian_model(cfg->llm_model) ? DASHSCOPE_CHAT_URL : SILICONFLOW_CHAT_URL;
 
     lock_sf();
     esp_http_client_handle_t client = NULL;
-    esp_err_t err = open_sf_post(
-        "https://api.siliconflow.cn/v1/chat/completions",
-        cfg->api_key, "application/json", (int)req_len, &client);
+    esp_err_t err = open_sf_post(url, cfg->api_key, "application/json", (int)req_len, &client);
     bool keep_ok = false;
     if (err == ESP_OK) {
         err = write_all_cancellable(client, (const uint8_t *)request_json, req_len, deadline, cancel);
@@ -528,6 +694,114 @@ esp_err_t cloud_client_llm(const device_config_t *cfg, const char *request_json,
     return err;
 }
 
+static esp_err_t cloud_client_tts_bailian(const device_config_t *cfg, const char *text,
+                                          uint8_t **out_pcm, size_t *out_len, uint32_t *elapsed_ms,
+                                          const cloud_cancel_t *cancel)
+{
+    char *req_json = local_host_build_bailian_tts_request(cfg->tts_model, cfg->tts_voice, text);
+    if (req_json == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    char *audio_url = (char *)alloc_psram_or_heap(2048);
+    if (audio_url == NULL) {
+        free(req_json);
+        return ESP_ERR_NO_MEM;
+    }
+    audio_url[0] = '\0';
+
+    const int64_t started = now_ms();
+    const int64_t deadline = started + 20000;
+    const size_t req_len = strlen(req_json);
+
+    lock_sf();
+    esp_http_client_handle_t client = NULL;
+    esp_err_t err = open_sf_post(
+        DASHSCOPE_TTS_URL, cfg->api_key, "application/json", (int)req_len, &client);
+    bool keep_ok = false;
+    if (err == ESP_OK) {
+        err = write_all_cancellable(client, (const uint8_t *)req_json, req_len, deadline, cancel);
+        if (err == ESP_OK) err = fetch_headers_cancellable(client, deadline, cancel);
+        const int status = err == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+        uint8_t *body = NULL;
+        size_t body_len = 0;
+        if (err == ESP_OK) {
+            err = read_body_cancellable(client, 16 * 1024, &body, &body_len, deadline, cancel);
+        }
+        keep_ok = (err == ESP_OK && status == 200 && esp_http_client_is_complete_data_received(client));
+        if (err == ESP_OK && status != 200) {
+            ESP_LOGW(TAG, "Bailian TTS HTTP %d", status);
+            err = ESP_FAIL;
+        }
+        if (err == ESP_OK && !local_host_parse_bailian_tts_url((const char *)body, audio_url, 2048)) {
+            ESP_LOGW(TAG, "Bailian TTS missing audio url");
+            err = ESP_FAIL;
+        }
+        free(body);
+    }
+    free(req_json);
+    finish_sf_post(keep_ok);
+    unlock_sf();
+
+    if (err == ESP_OK) {
+        esp_http_client_config_t dl_cfg = {
+            .url = audio_url,
+            .method = HTTP_METHOD_GET,
+            .timeout_ms = 8000,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .buffer_size = 4096,
+        };
+        esp_http_client_handle_t dl_client = esp_http_client_init(&dl_cfg);
+        if (dl_client == NULL) {
+            err = ESP_ERR_NO_MEM;
+        } else {
+            err = esp_http_client_open(dl_client, 0);
+            if (err == ESP_OK) {
+                esp_http_client_set_timeout_ms(dl_client, 1500);
+                err = fetch_headers_cancellable(dl_client, deadline, cancel);
+            }
+            const int dl_status = err == ESP_OK ? esp_http_client_get_status_code(dl_client) : 0;
+            uint8_t *wav_buf = NULL;
+            size_t wav_len = 0;
+            if (err == ESP_OK && dl_status != 200) {
+                ESP_LOGW(TAG, "Bailian TTS WAV GET HTTP %d", dl_status);
+                err = ESP_FAIL;
+            }
+            if (err == ESP_OK) {
+                err = read_body_cancellable(
+                    dl_client, CLOUD_MAX_TTS_BYTES + 4096u, &wav_buf, &wav_len, deadline, cancel);
+            }
+            esp_http_client_close(dl_client);
+            esp_http_client_cleanup(dl_client);
+
+            if (err == ESP_OK) {
+                size_t pcm_offset = 0;
+                if (!local_host_strip_wav_header(wav_buf, wav_len, &pcm_offset)) {
+                    free(wav_buf);
+                    err = ESP_FAIL;
+                } else {
+                    const size_t pcm_len = (wav_len - pcm_offset) & ~(size_t)1u;
+                    if (pcm_len == 0 || pcm_len > CLOUD_MAX_TTS_BYTES) {
+                        free(wav_buf);
+                        err = ESP_ERR_INVALID_SIZE;
+                    } else {
+                        memmove(wav_buf, wav_buf + pcm_offset, pcm_len);
+                        *out_pcm = wav_buf;
+                        *out_len = pcm_len;
+                    }
+                }
+            } else {
+                free(wav_buf);
+            }
+        }
+    }
+
+    free(audio_url);
+    if (elapsed_ms != NULL) {
+        *elapsed_ms = (uint32_t)(now_ms() - started);
+    }
+    return err;
+}
+
 esp_err_t cloud_client_tts(const device_config_t *cfg, const char *text,
                            uint8_t **out_pcm, size_t *out_len, uint32_t *elapsed_ms,
                            const cloud_cancel_t *cancel)
@@ -538,6 +812,10 @@ esp_err_t cloud_client_tts(const device_config_t *cfg, const char *text,
     if (cfg == NULL || cfg->api_key[0] == '\0' || text == NULL || text[0] == '\0' ||
         out_pcm == NULL || out_len == NULL) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    if (is_bailian_model(cfg->tts_model)) {
+        return cloud_client_tts_bailian(cfg, text, out_pcm, out_len, elapsed_ms, cancel);
     }
 
     char *req_json = local_host_build_tts_request(cfg->tts_model, cfg->tts_voice, text);
@@ -552,7 +830,7 @@ esp_err_t cloud_client_tts(const device_config_t *cfg, const char *text,
     lock_sf();
     esp_http_client_handle_t client = NULL;
     esp_err_t err = open_sf_post(
-        "https://api.siliconflow.cn/v1/audio/speech",
+        SILICONFLOW_TTS_URL,
         cfg->api_key, "application/json", (int)req_len, &client);
     bool keep_ok = false;
     if (err == ESP_OK) {

@@ -9,8 +9,8 @@
 视觉只提供可见线索与可纠正的建议，不推断性别、恋爱关系或内心情绪。恋爱/约会主题由用户主动选择；多人不直接等同于会议。开发版已接入 UVC 快照、本机 YuNet 和可纠正的双人/同桌候选。
 
 当前开发版采用中文状态屏，支持**双模运行**：
-1. **独立直连模式（可脱离笔记本）**：5V 供电 + 2.4 GHz Wi-Fi 直连硅基流动（`SenseVoiceSmall` ASR → `Qwen2.5-7B-Instruct` LLM → `CosyVoice2-0.5B` PCM TTS），板端运行主持状态机、SPIFFS 开场白离线缓存、端侧离线人脸计数（`esp-dl` `ESPDET_PICO_416_416_FACE`）及内置网页配网/调试台（`http://<设备IP>/`）。
-2. **PC Gateway 模式（完全保留兼容）**：在设备网页控制台或 `firmware/build.ps1 -GatewayUri` 填入电脑 Gateway 地址即可切回 `gateway/server.py`，继续使用本机 OpenCV YuNet（`gateway/scene_vision.py`、`gateway/models/face_detection_yunet_2023mar.onnx`）与 `vision_module/`。
+1. **独立直连模式（可脱离笔记本）**：5V 供电 + 2.4 GHz Wi-Fi 直连**阿里云百炼**（`qwen3-asr-flash` ASR → `qwen-flash` LLM → `qwen3-tts-flash` 24 kHz WAV/PCM TTS，保留硅基流动兼容），板端运行主持状态机、SPIFFS 16 组开场白离线缓存、端侧离线人脸计数（`esp-dl` `ESPDET_PICO_416_416_FACE`）及内置网页配网/调试台（`http://<设备IP>/`）。
+2. **PC Gateway 模式（完全保留兼容）**：在设备网页控制台或 `firmware/build.ps1 -GatewayUri` 填入电脑 Gateway 地址即可切回 `gateway/server.py`（默认同样走阿里云百炼，支持 `-Provider siliconflow` 切回硅基流动），继续使用本机 OpenCV YuNet（`gateway/scene_vision.py`、`gateway/models/face_detection_yunet_2023mar.onnx`）与 `vision_module/`。
 
 整机仍待现场试用，首版范围为受控原型。
 
@@ -24,7 +24,7 @@
 
 - DNESP32S3B V1.1 设备联网
 - K0 按键控制录音开始/结束
-- Gateway 串联 SenseVoice ASR → DeepSeek LLM → Edge TTS
+- Gateway 串联阿里云百炼 `qwen3-asr-flash` ASR → `qwen-flash` LLM → `qwen3-tts-flash` TTS（保留硅基流动与 Edge TTS 兼容/回退）
 - ES8311 + 板载扬声器播放
 - 播报中本地打断，旧音频清理，下一轮可恢复
 - ST7789 状态屏显示联网、聆听、思考、播报、打断和错误状态
@@ -70,3 +70,13 @@ Gateway 不使用系统默认 Python。首次运行 `gateway\bootstrap.ps1`，�
 摄像头接口和选型见 [CAMERA_SELECTION.md](docs/CAMERA_SELECTION.md)。
 
 电脑本地调试面板：启动 `gateway\start.ps1` 后打开 `http://127.0.0.1:8765/`，实时查看识别原文、AI 回复、冷场建议、耗时和错误；新版固件支持授权单帧快照预览。面板仅限本机访问，不自动保存内容，详见 [Gateway 文档](gateway/README.md)。
+
+## 期末验收交付与一键核验
+
+- **全套期末验收材料**：见 [期末验收/README_交付总览.md](期末验收/README_交付总览.md)（含 8 份独立项目文档 `.md`/`.docx`、14 页答辩 PPT、演示视频分镜脚本、答辩发言稿与 Q&A 备查、现场核对清单）。
+- **工具链与关键依赖版本**：ESP-IDF `v5.5.6`（`esp-dl 3.3.17`、`human_face_detect 0.5.3`、`esp_new_jpeg 1.0.2`、`usb_host_uvc 2.6.0`、`esp_websocket_client 1.8.0`）；Python `3.12.12`（`websockets 15.0.1`、`httpx 0.28.1`、`pytest 8.4.2`、`edge-tts 7.3.1`、`opencv-python-headless 4.14.0.94`）。
+- **一键核验命令**（离线镜像校验 + 70 项 pytest + 6 项面板测试 + 7 组 C 固件单测 + 内存统计）：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\期末验收\03_现场验收工具与清单\verify_acceptance.ps1
+  ```
+  现场连板时可追加 `-DeviceIp <设备IP> -VisionTest`。

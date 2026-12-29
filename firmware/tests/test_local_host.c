@@ -178,7 +178,52 @@ static void test_json_helpers(void)
     assert(strcmp(out, "你好世界") == 0);
     assert(local_host_parse_asr_response("{\"text\":\"\"}", out, sizeof(out)));
     assert(out[0] == '\0');
+    assert(local_host_parse_asr_response("{\"choices\":[{\"message\":{\"content\":\"  破冰小子你好  \"}}]}", out, sizeof(out)));
+    assert(strcmp(out, "破冰小子你好") == 0);
+    assert(local_host_parse_asr_response("{\"choices\":[{\"message\":{\"content\":\"\"}}]}", out, sizeof(out)));
+    assert(out[0] == '\0');
+    assert(local_host_parse_asr_response("{\"choices\":[{\"message\":{\"content\":[{\"text\":\"  你好  \"}]}}]}", out, sizeof(out)));
+    assert(strcmp(out, "你好") == 0);
     assert(!local_host_parse_asr_response("not json", out, sizeof(out)));
+
+    char *bl_tts = local_host_build_bailian_tts_request("qwen3-tts-flash", "Cherry", "你好");
+    assert(bl_tts != NULL);
+    parsed = cJSON_Parse(bl_tts);
+    assert(parsed != NULL);
+    assert(strcmp(cJSON_GetObjectItem(parsed, "model")->valuestring, "qwen3-tts-flash") == 0);
+    cJSON *bl_in = cJSON_GetObjectItem(parsed, "input");
+    assert(strcmp(cJSON_GetObjectItem(bl_in, "voice")->valuestring, "Cherry") == 0);
+    assert(strcmp(cJSON_GetObjectItem(bl_in, "language_type")->valuestring, "Chinese") == 0);
+    cJSON_Delete(parsed);
+    cJSON_free(bl_tts);
+
+    char url_buf[128];
+    assert(local_host_parse_bailian_tts_url("{\"output\":{\"audio\":{\"url\":\"https://cdn.example/a.wav\"}}}", url_buf, sizeof(url_buf)));
+    assert(strcmp(url_buf, "https://cdn.example/a.wav") == 0);
+    assert(!local_host_parse_bailian_tts_url("{\"output\":{\"audio\":{}}}", url_buf, sizeof(url_buf)));
+    assert(!local_host_parse_bailian_tts_url("not json", url_buf, sizeof(url_buf)));
+
+    uint8_t wav[50] = {
+        'R','I','F','F', 42,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0xc0,0x5d,0,0, 0x80,0xbb,0,0, 2,0, 16,0,
+        'd','a','t','a', 0xff,0xff,0xff,0x7f,
+        1,2,3,4,5,6
+    };
+    size_t pcm_off = 0;
+    assert(local_host_strip_wav_header(wav, sizeof(wav), &pcm_off));
+    assert(pcm_off == 44);
+    assert(!local_host_strip_wav_header(wav, 44, &pcm_off));
+    assert(!local_host_strip_wav_header(wav, 10, &pcm_off));
+
+    uint8_t wav_extra[62] = {
+        'R','I','F','F', 54,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0xc0,0x5d,0,0, 0x80,0xbb,0,0, 2,0, 16,0,
+        'L','I','S','T', 3,0,0,0, 'a','b','c',0,
+        'd','a','t','a', 6,0,0,0,
+        1,2,3,4,5,6
+    };
+    assert(local_host_strip_wav_header(wav_extra, sizeof(wav_extra), &pcm_off));
+    assert(pcm_off == 56);
 
     assert(local_host_parse_llm_response("{\"choices\":[{\"message\":{\"content\":\"  去公园散步吧  \"}}]}", out, sizeof(out)));
     assert(strcmp(out, "去公园散步吧") == 0);

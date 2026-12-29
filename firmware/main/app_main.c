@@ -845,7 +845,7 @@ static esp_err_t index_handler(httpd_req_t *request)
         "<form id='f'>"
         "<label>Wi-Fi SSID<input name='wifi_ssid' id='wifi_ssid'></label>"
         "<label>Wi-Fi 密码（留空保持不变）<input name='wifi_pass' type='password'></label>"
-        "<label>SiliconFlow API Key（留空保持不变）<input name='api_key' type='password'></label>"
+        "<label>云端 API Key（阿里云百炼 / 硅基流动，留空保持不变）<input name='api_key' type='password'></label>"
         "<label>Gateway URI（留空=独立直连模式）<input name='gateway_uri' id='gateway_uri' placeholder='ws://192.168.137.1:8765'></label>"
         "<button type='submit'>保存并重启</button> <span id='msg'></span>"
         "</form><script>"
@@ -900,10 +900,10 @@ static esp_err_t config_handler(httpd_req_t *request)
         free(buf);
         return res;
     }
-    if (request->content_len <= 0 || request->content_len >= 512) {
+    if (request->content_len <= 0 || request->content_len >= 1024) {
         return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid config request");
     }
-    char *body = malloc(512);
+    char *body = malloc(1024);
     if (body == NULL) {
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
     }

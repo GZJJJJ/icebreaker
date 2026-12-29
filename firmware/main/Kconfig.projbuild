@@ -52,25 +52,25 @@ config ICEBREAKER_GATEWAY_URI
         standalone direct-cloud mode. Do not expose the development Gateway publicly.
 
 config ICEBREAKER_SILICONFLOW_API_KEY
-    string "SiliconFlow API Key"
+    string "Cloud API Key (Alibaba Cloud Bailian / SiliconFlow)"
     default ""
     help
-        Local-only SiliconFlow API key for standalone mode; never commit.
+        Local-only cloud API key for standalone mode; never commit.
 
 config ICEBREAKER_ASR_MODEL
-    string "SiliconFlow ASR model"
-    default "FunAudioLLM/SenseVoiceSmall"
+    string "Cloud ASR model"
+    default "qwen3-asr-flash"
 
 config ICEBREAKER_LLM_MODEL
-    string "SiliconFlow LLM model"
-    default "Qwen/Qwen2.5-7B-Instruct"
+    string "Cloud LLM model"
+    default "qwen-flash"
 
 config ICEBREAKER_TTS_MODEL
-    string "SiliconFlow TTS model"
-    default "FunAudioLLM/CosyVoice2-0.5B"
+    string "Cloud TTS model"
+    default "qwen3-tts-flash"
 
 config ICEBREAKER_TTS_VOICE
-    string "SiliconFlow TTS voice"
-    default "FunAudioLLM/CosyVoice2-0.5B:anna"
+    string "Cloud TTS voice"
+    default "Cherry"
 
 endmenu
